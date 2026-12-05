@@ -1,8 +1,13 @@
 param(
     [string]$Out = "shot.png",
     [switch]$Project,
+    [string]$ProjectPath = "",
     [string]$Mode = "",
-    [switch]$ClickStart
+    [switch]$ClickStart,
+    [int]$ClickX = -1,
+    [int]$ClickY = -1,
+    [int]$WaitMs = 900,
+    [string]$Type = ""
 )
 
 Add-Type @"
@@ -22,13 +27,28 @@ public class WinShot {
 "@
 Add-Type -AssemblyName System.Drawing
 
-if ($Project) { $env:FRAME_OPEN_PROJECT = "1" } else { Remove-Item Env:FRAME_OPEN_PROJECT -ErrorAction SilentlyContinue }
+if ($ProjectPath -ne "") { $env:FRAME_OPEN_PROJECT = $ProjectPath }
+elseif ($Project) { $env:FRAME_OPEN_PROJECT = "1" }
+else { Remove-Item Env:FRAME_OPEN_PROJECT -ErrorAction SilentlyContinue }
 if ($Mode -ne "") { $env:FRAME_MODE = $Mode } else { Remove-Item Env:FRAME_MODE -ErrorAction SilentlyContinue }
 
 $p = Start-Process -FilePath "$PSScriptRoot\..\target\debug\frame.exe" -PassThru
-Start-Sleep -Seconds 3
-$p.Refresh()
-$h = $p.MainWindowHandle
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 250
+    $p.Refresh()
+    if ($p.HasExited) { throw "Frame завершился с кодом $($p.ExitCode)" }
+    if ($p.MainWindowHandle -ne 0) {
+        $probe = New-Object WinShot+RECT
+        [WinShot]::GetClientRect($p.MainWindowHandle, [ref]$probe) | Out-Null
+        if (($probe.Right - $probe.Left) -gt 100 -and ($probe.Bottom - $probe.Top) -gt 100) {
+            $h = $p.MainWindowHandle
+            break
+        }
+    }
+}
+if ($h -eq [IntPtr]::Zero) { throw "Не дождались окна Frame" }
+Start-Sleep -Milliseconds 900
 [WinShot]::ShowWindow($h, 9) | Out-Null
 [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0045) | Out-Null
 [WinShot]::SetForegroundWindow($h) | Out-Null
@@ -44,6 +64,22 @@ if ($ClickStart) {
     Start-Sleep -Milliseconds 900
 }
 
+if ($ClickX -ge 0 -and $ClickY -ge 0) {
+    $cp = New-Object WinShot+POINT
+    $cp.X = $ClickX; $cp.Y = $ClickY
+    [WinShot]::ClientToScreen($h, [ref]$cp) | Out-Null
+    [WinShot]::SetCursorPos($cp.X, $cp.Y) | Out-Null
+    [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds $WaitMs
+}
+
+if ($Type -ne "") {
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.SendKeys]::SendWait($Type)
+    Start-Sleep -Milliseconds 700
+}
+
 $cr = New-Object WinShot+RECT
 [WinShot]::GetClientRect($h, [ref]$cr) | Out-Null
 $pt = New-Object WinShot+POINT
@@ -51,6 +87,7 @@ $pt.X = 0; $pt.Y = 0
 [WinShot]::ClientToScreen($h, [ref]$pt) | Out-Null
 $w = $cr.Right - $cr.Left
 $hh = $cr.Bottom - $cr.Top
+Write-Output "h=$h client=$($cr.Left),$($cr.Top),$($cr.Right),$($cr.Bottom) screen=$($pt.X),$($pt.Y) size=${w}x${hh}"
 
 $bmp = New-Object System.Drawing.Bitmap $w, $hh
 $g = [System.Drawing.Graphics]::FromImage($bmp)

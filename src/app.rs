@@ -1,7 +1,15 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
 use eframe::egui;
 
-use crate::model::{FileKind, Mode, Project, RecentProject, Tab};
-use crate::theme;
+use crate::build::BuildJob;
+use crate::model::{Document, FileKind, Mode};
+use crate::project::{self, FileNode, Project};
+use crate::settings::{self, Kit, ProjectSettings, Settings};
 use crate::{ui, workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,38 +18,120 @@ pub enum Screen {
     Project,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildState {
+    Idle,
+    Building,
+    Success,
+    Failed,
+}
+
+impl BuildState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle | Self::Success => "Сборка",
+            Self::Building => "Сборка…",
+            Self::Failed => "Ошибка",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SettingsForm {
+    pub qmake: String,
+    pub make: String,
+    pub qt_bin: String,
+    pub make_bin: String,
+    pub build_dir: String,
+    pub run_target: String,
+}
+
+impl SettingsForm {
+    pub fn from_kit(kit: Option<&Kit>, project: Option<&Project>) -> Self {
+        let mut form = Self::default();
+        if let Some(kit) = kit {
+            form.qmake = kit.qmake.display().to_string();
+            form.make = kit.make.display().to_string();
+            form.qt_bin = kit.qt_bin.display().to_string();
+            form.make_bin = kit.make_bin.display().to_string();
+        }
+        if let Some(project) = project {
+            form.build_dir = project.relative(&project.build_dir);
+            form.run_target = project
+                .run_target
+                .as_ref()
+                .map(|p| project.relative(p))
+                .unwrap_or_default();
+        }
+        form
+    }
+}
+
 pub struct FrameApp {
     pub screen: Screen,
     pub mode: Mode,
     pub project: Option<Project>,
-    pub tabs: Vec<Tab>,
-    pub active_tab: usize,
-    pub recent: Vec<RecentProject>,
-    pub caret_line: usize,
-    pub status: String,
+    pub documents: Vec<Document>,
+    pub active_doc: usize,
+    pub settings: Settings,
+    pub kits: Vec<Kit>,
+    pub settings_form: SettingsForm,
+    pub settings_open: bool,
+    pub close_request: Option<usize>,
+    pub console: Vec<String>,
+    pub console_visible: bool,
+    pub build_state: BuildState,
+    pub build_job: Option<BuildJob>,
+    pub run_child: Option<Child>,
+    pub start_error: Option<String>,
 }
 
 impl FrameApp {
     pub fn new() -> Self {
+        let mut settings = Settings::load();
+        let kits = settings::detect_kits();
+        if settings.kit.is_none() {
+            settings.kit = settings::default_kit(&kits);
+        }
+        if settings.recents.is_empty() {
+            let demo = PathBuf::from(r"D:\Projects\GNSS_Software");
+            if demo.is_dir() {
+                settings.push_recent("GNSS_Software", &demo);
+                let _ = settings.save();
+            }
+        }
+
         let mut app = Self {
             screen: Screen::Start,
             mode: Mode::Cpp,
             project: None,
-            tabs: Vec::new(),
-            active_tab: 0,
-            recent: vec![RecentProject {
-                name: "gnss-console".to_owned(),
-                path: "~/projects/gnss-console".to_owned(),
-            }],
-            caret_line: 1,
-            status: "Сборка".to_owned(),
+            documents: Vec::new(),
+            active_doc: 0,
+            settings,
+            kits,
+            settings_form: SettingsForm::default(),
+            settings_open: false,
+            close_request: None,
+            console: Vec::new(),
+            console_visible: false,
+            build_state: BuildState::Idle,
+            build_job: None,
+            run_child: None,
+            start_error: None,
         };
-        // Test hook used by the screenshot verification step.
-        if std::env::var_os("FRAME_OPEN_PROJECT").is_some() {
-            app.open_project();
+
+        if let Ok(value) = std::env::var("FRAME_OPEN_PROJECT") {
+            let path = if value == "1" {
+                app.settings.recents.first().map(|r| r.path.clone())
+            } else {
+                Some(PathBuf::from(value))
+            };
+            if let Some(path) = path {
+                app.open_project(path);
+            }
         }
-        if let Ok(mode) = std::env::var("FRAME_MODE") {
-            match mode.as_str() {
+        if let Ok(value) = std::env::var("FRAME_MODE") {
+            match value.as_str() {
                 "qml" => app.set_mode(Mode::Qml),
                 "widgets" => app.set_mode(Mode::Widgets),
                 _ => {}
@@ -50,78 +140,499 @@ impl FrameApp {
         app
     }
 
-    pub fn open_project(&mut self) {
-        self.project = Some(Project::demo());
-        self.tabs = vec![
-            Tab::new("src/main.cpp", "main.cpp", FileKind::Cpp),
-            Tab::new("qml/Main.qml", "Main.qml", FileKind::Qml),
-            Tab::new(
-                "widgets/ConnectionDialog.ui",
-                "ConnectionDialog.ui",
-                FileKind::Ui,
-            ),
-        ];
-        self.active_tab = 0;
-        self.mode = Mode::Cpp;
-        self.caret_line = 16;
-        self.screen = Screen::Project;
-        self.status = "Сборка".to_owned();
+    pub fn open_project(&mut self, root: PathBuf) {
+        self.stop_run();
+        self.build_job = None;
+        match Project::open(root.clone()) {
+            Ok(mut project) => {
+                let saved = self.settings.project_settings(&project.root);
+                if let Some(build_dir) = saved.build_dir {
+                    project.build_dir = build_dir;
+                }
+                if let Some(run_target) = saved.run_target {
+                    project.run_target = Some(run_target);
+                }
+
+                self.settings.push_recent(&project.name, &project.root);
+                self.settings_form =
+                    SettingsForm::from_kit(self.settings.kit.as_ref(), Some(&project));
+                let _ = self.settings.save();
+
+                self.project = Some(project);
+                self.documents.clear();
+                self.active_doc = 0;
+                self.mode = Mode::Cpp;
+                self.screen = Screen::Project;
+                self.console.clear();
+                self.console_visible = false;
+                self.build_state = BuildState::Idle;
+                self.start_error = None;
+                self.open_initial_file();
+            }
+            Err(err) => {
+                self.start_error = Some(format!(
+                    "Не удалось открыть проект {}: {err}",
+                    root.display()
+                ));
+            }
+        }
     }
 
-    pub fn active_tab(&self) -> Option<&Tab> {
-        self.tabs.get(self.active_tab)
+    fn open_initial_file(&mut self) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let preferred = [
+            "src/Core/main.cpp",
+            "src/main.cpp",
+            "main.cpp",
+            "Forms/main.qml",
+            "qml/Main.qml",
+            "main.qml",
+        ];
+        for rel in preferred {
+            let path = project.root.join(rel);
+            if path.is_file() {
+                self.open_file(path);
+                return;
+            }
+        }
+        if let Some(path) = first_file(project, Mode::Cpp) {
+            self.open_file(path);
+        }
+    }
+
+    pub fn open_file(&mut self, path: PathBuf) {
+        if let Some(project) = &mut self.project {
+            project.expand_to(&path);
+        }
+        if let Some(index) = self.documents.iter().position(|d| d.path == path) {
+            self.active_doc = index;
+            self.mode = self.documents[index].kind.mode();
+            return;
+        }
+        let too_large = fs::metadata(&path)
+            .map(|m| m.len() > 4 * 1024 * 1024)
+            .unwrap_or(false);
+        if too_large {
+            self.message(format!(
+                "Файл слишком большой для редактора: {}",
+                path.display()
+            ));
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let doc = Document::new(path, text);
+                self.mode = doc.kind.mode();
+                self.documents.push(doc);
+                self.active_doc = self.documents.len() - 1;
+                self.start_error = None;
+            }
+            Err(err) => self.message(format!(
+                "Не удалось открыть {}: {err}",
+                path.display()
+            )),
+        }
+    }
+
+    pub fn save_active(&mut self) {
+        let index = self.active_doc;
+        if let Err(err) = self.save_doc(index) {
+            let path = self
+                .documents
+                .get(index)
+                .map(|d| d.path.display().to_string())
+                .unwrap_or_default();
+            self.message(format!("Не удалось сохранить {path}: {err}"));
+        }
+    }
+
+    fn save_doc(&mut self, index: usize) -> io::Result<()> {
+        let Some(doc) = self.documents.get_mut(index) else {
+            return Ok(());
+        };
+        fs::write(&doc.path, &doc.text)?;
+        doc.mark_saved();
+        Ok(())
+    }
+
+    pub fn close_doc(&mut self, index: usize) {
+        if index >= self.documents.len() {
+            return;
+        }
+        if self.documents[index].dirty {
+            self.close_request = Some(index);
+        } else {
+            self.remove_doc(index);
+        }
+    }
+
+    pub fn remove_doc(&mut self, index: usize) {
+        if index >= self.documents.len() {
+            return;
+        }
+        self.documents.remove(index);
+        if self.active_doc > index {
+            self.active_doc -= 1;
+        }
+        if self.active_doc >= self.documents.len() {
+            self.active_doc = self.documents.len().saturating_sub(1);
+        }
+    }
+
+    pub fn confirm_close(&mut self, save: bool) {
+        let Some(index) = self.close_request else {
+            return;
+        };
+        if save {
+            if let Err(err) = self.save_doc(index) {
+                self.message(format!("Не удалось сохранить файл: {err}"));
+                return;
+            }
+        }
+        self.remove_doc(index);
+        self.close_request = None;
+    }
+
+    pub fn cancel_close(&mut self) {
+        self.close_request = None;
+    }
+
+    pub fn toggle_folder(&mut self, path: &Path) {
+        if let Some(project) = &mut self.project {
+            project.toggle(path);
+        }
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
-        if let Some(index) = self.tabs.iter().position(|t| t.kind.mode() == mode) {
-            self.active_tab = index;
-            self.caret_line = default_caret(&self.tabs[index].path);
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|doc| doc.kind.mode() == mode)
+        {
+            self.active_doc = index;
+            return;
+        }
+        if let Some(path) = self
+            .project
+            .as_ref()
+            .and_then(|project| preferred_file(project, mode))
+        {
+            self.open_file(path);
         }
     }
 
-    pub fn open_file(&mut self, path: &str) {
-        let Some(kind) = self.project.as_ref().and_then(|p| p.find(path)).map(|n| n.kind) else {
+    pub fn pick_project(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Открыть проект")
+            .pick_folder()
+        {
+            self.open_project(dir);
+        }
+    }
+
+    pub fn message(&mut self, text: String) {
+        if self.screen == Screen::Project {
+            self.console.push(text);
+            self.console_visible = true;
+        } else {
+            self.start_error = Some(text);
+        }
+    }
+
+    pub fn clear_console(&mut self) {
+        self.console.clear();
+    }
+
+    pub fn start_build(&mut self) {
+        if self.build_job.is_some() {
+            self.message("Сборка уже идёт.".to_owned());
+            return;
+        }
+        let Some(project) = &self.project else {
             return;
         };
-        if let Some(index) = self.tabs.iter().position(|t| t.path == path) {
-            self.active_tab = index;
-        } else {
-            let title = path.rsplit('/').next().unwrap_or(path).to_owned();
-            self.tabs.push(Tab::new(path, &title, kind));
-            self.active_tab = self.tabs.len() - 1;
+        let Some(kit) = &self.settings.kit else {
+            self.message("Не выбран комплект Qt. Откройте «Комплект».".to_owned());
+            return;
+        };
+        if !project.build_dir.exists() {
+            if let Err(err) = fs::create_dir_all(&project.build_dir) {
+                self.message(format!("Не удалось создать папку сборки: {err}"));
+                return;
+            }
         }
-        self.mode = kind.mode();
-        self.caret_line = default_caret(path);
-    }
-
-    pub fn close_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() {
+        let makefile = project.build_dir.join("Makefile");
+        if project.pro.is_none() && !makefile.is_file() {
+            self.message("В проекте нет .pro или Makefile.".to_owned());
             return;
         }
-        self.tabs.remove(index);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len().saturating_sub(1);
+
+        let path_env = env_with(&kit.qt_bin, &kit.make_bin);
+        let mut commands = Vec::new();
+        if !makefile.is_file() {
+            if let Some(pro) = &project.pro {
+                let mut qmake = Command::new(&kit.qmake);
+                qmake
+                    .current_dir(&project.build_dir)
+                    .arg("-o")
+                    .arg("Makefile")
+                    .arg(pro)
+                    .args(["-spec", "win32-g++", "CONFIG+=debug", "CONFIG+=qml_debug"])
+                    .env("PATH", &path_env);
+                commands.push(qmake);
+            }
+        }
+        let jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let mut make = Command::new(&kit.make);
+        make.current_dir(&project.build_dir)
+            .arg(format!("-j{jobs}"))
+            .env("PATH", &path_env);
+        commands.push(make);
+
+        self.console.clear();
+        self.console_visible = true;
+        self.build_state = BuildState::Building;
+        self.build_job = Some(BuildJob::start(commands));
+    }
+
+    pub fn start_run(&mut self) {
+        if self.run_child.is_some() {
+            self.message("Программа уже запущена.".to_owned());
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let target = project
+            .run_target
+            .clone()
+            .or_else(|| project::detect_run_target(&project.build_dir, &project.target_name()));
+        let Some(target) = target else {
+            self.message("Не найден exe. Соберите проект.".to_owned());
+            return;
+        };
+        let Some(kit) = &self.settings.kit else {
+            self.message("Не выбран комплект Qt.".to_owned());
+            return;
+        };
+        let path_env = env_with(&kit.qt_bin, &kit.make_bin);
+        let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        let display = project.relative(&target);
+        match Command::new(&target)
+            .current_dir(dir)
+            .env("PATH", path_env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                self.run_child = Some(child);
+                self.console.push(format!("Запуск: {display}"));
+                self.console_visible = true;
+            }
+            Err(err) => self.message(format!("Не удалось запустить {display}: {err}")),
         }
     }
 
-    pub fn active_path(&self) -> Option<&str> {
-        self.active_tab().map(|t| t.path.as_str())
+    pub fn stop_run(&mut self) {
+        if let Some(mut child) = self.run_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.message("Процесс остановлен.".to_owned());
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run_child.is_some()
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_form =
+            SettingsForm::from_kit(self.settings.kit.as_ref(), self.project.as_ref());
+        self.settings_open = true;
+    }
+
+    pub fn auto_detect(&mut self) {
+        self.kits = settings::detect_kits();
+        if let Some(kit) = settings::default_kit(&self.kits) {
+            self.settings_form.qmake = kit.qmake.display().to_string();
+            self.settings_form.make = kit.make.display().to_string();
+            self.settings_form.qt_bin = kit.qt_bin.display().to_string();
+            self.settings_form.make_bin = kit.make_bin.display().to_string();
+        }
+        if let Some(project) = &self.project {
+            self.settings_form.build_dir = project.build_dir.display().to_string();
+            self.settings_form.run_target = project
+                .run_target
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        let qmake = PathBuf::from(self.settings_form.qmake.trim());
+        let make = PathBuf::from(self.settings_form.make.trim());
+        if qmake.as_os_str().is_empty() || make.as_os_str().is_empty() {
+            self.message("Укажите qmake и mingw32-make.".to_owned());
+            return;
+        }
+        let name = self
+            .kits
+            .iter()
+            .find(|kit| kit.qmake == qmake)
+            .map(|kit| kit.name.clone())
+            .unwrap_or_else(|| "Пользовательский комплект".to_owned());
+        self.settings.kit = Some(Kit {
+            name,
+            qmake,
+            make,
+            qt_bin: PathBuf::from(self.settings_form.qt_bin.trim()),
+            make_bin: PathBuf::from(self.settings_form.make_bin.trim()),
+        });
+
+        if let Some(project) = &mut self.project {
+            let root = project.root.clone();
+            let build_dir = resolve_path(&root, self.settings_form.build_dir.trim());
+            if !build_dir.as_os_str().is_empty() {
+                project.build_dir = build_dir.clone();
+            }
+            let run_raw = self.settings_form.run_target.trim();
+            project.run_target = (!run_raw.is_empty()).then(|| resolve_path(&root, run_raw));
+            self.settings.set_project_settings(
+                &project.root,
+                ProjectSettings {
+                    build_dir: Some(project.build_dir.clone()),
+                    run_target: project.run_target.clone(),
+                },
+            );
+        }
+
+        let _ = self.settings.save();
+        self.settings_open = false;
+    }
+
+    fn drain_build(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.build_job else {
+            return;
+        };
+        let lines = job.lines();
+        let running = job.is_running();
+        let failed = job.failed();
+        self.console = lines;
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+        self.build_state = if failed {
+            BuildState::Failed
+        } else {
+            BuildState::Success
+        };
+        self.build_job = None;
+        if self.build_state == BuildState::Success {
+            if let Some(project) = &mut self.project {
+                project.run_target =
+                    project::detect_run_target(&project.build_dir, &project.target_name());
+            }
+        }
+    }
+
+    fn check_run(&mut self, ctx: &egui::Context) {
+        let status = match &mut self.run_child {
+            Some(child) => child.try_wait(),
+            None => return,
+        };
+        match status {
+            Ok(Some(status)) => {
+                self.console.push(format!("Процесс завершён: {status}"));
+                self.run_child = None;
+            }
+            Ok(None) => ctx.request_repaint_after(Duration::from_millis(500)),
+            Err(err) => {
+                self.console.push(format!("Ошибка процесса: {err}"));
+                self.run_child = None;
+            }
+        }
     }
 }
 
-fn default_caret(path: &str) -> usize {
-    if path.ends_with("main.cpp") {
-        16
-    } else if path.ends_with("Main.qml") {
-        14
-    } else {
-        1
+fn env_with(qt_bin: &Path, make_bin: &Path) -> String {
+    let mut parts = Vec::new();
+    if !qt_bin.as_os_str().is_empty() {
+        parts.push(qt_bin.to_string_lossy().to_string());
     }
+    if !make_bin.as_os_str().is_empty() {
+        parts.push(make_bin.to_string_lossy().to_string());
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        parts.push(path);
+    }
+    parts.join(";")
+}
+
+fn resolve_path(root: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    }
+}
+
+fn preferred_file(project: &Project, mode: Mode) -> Option<PathBuf> {
+    let candidates: &[&str] = match mode {
+        Mode::Cpp => &["src/Core/main.cpp", "src/main.cpp", "main.cpp"],
+        Mode::Qml => &["Forms/main.qml", "qml/Main.qml", "main.qml"],
+        Mode::Widgets => &[],
+    };
+    for rel in candidates {
+        let path = project.root.join(rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    first_file(project, mode)
+}
+
+fn first_file(project: &Project, mode: Mode) -> Option<PathBuf> {
+    fn walk(nodes: &[FileNode], mode: Mode, out: &mut Option<PathBuf>) {
+        for node in nodes {
+            if node.kind != FileKind::Folder && node.kind.mode() == mode {
+                *out = Some(node.path.clone());
+                return;
+            }
+            if !node.children.is_empty() {
+                walk(&node.children, mode, out);
+                if out.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+    let mut out = None;
+    walk(&project.tree, mode, &mut out);
+    out
 }
 
 impl eframe::App for FrameApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_build(ui.ctx());
+        self.check_run(ui.ctx());
+
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
+            self.pick_project();
+        }
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::S)) {
+            self.save_active();
+        }
+
         egui::Panel::top("header")
             .default_size(52.0)
             .min_size(52.0)
@@ -129,7 +640,7 @@ impl eframe::App for FrameApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::TOP)
+                    .fill(crate::theme::TOP)
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ui, |ui| ui::header(self, ui));
@@ -137,7 +648,7 @@ impl eframe::App for FrameApp {
         match self.screen {
             Screen::Start => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG))
+                    .frame(egui::Frame::new().fill(crate::theme::BG))
                     .show(ui, |ui| ui::start_screen(self, ui));
             }
             Screen::Project => {
@@ -148,10 +659,25 @@ impl eframe::App for FrameApp {
                     .show_separator_line(false)
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::TOP)
+                            .fill(crate::theme::TOP)
                             .inner_margin(egui::Margin::ZERO),
                     )
                     .show(ui, |ui| ui::status_bar(self, ui));
+
+                if self.console_visible {
+                    egui::Panel::bottom("console")
+                        .default_size(170.0)
+                        .min_size(90.0)
+                        .max_size(420.0)
+                        .resizable(true)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::theme::RAIL)
+                                .inner_margin(egui::Margin::ZERO),
+                        )
+                        .show(ui, |ui| ui::console(self, ui));
+                }
 
                 egui::Panel::left("sidebar")
                     .default_size(224.0)
@@ -160,13 +686,13 @@ impl eframe::App for FrameApp {
                     .resizable(false)
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::RAIL)
+                            .fill(crate::theme::RAIL)
                             .inner_margin(egui::Margin::ZERO),
                     )
                     .show(ui, |ui| ui::sidebar(self, ui));
 
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG))
+                    .frame(egui::Frame::new().fill(crate::theme::BG))
                     .show(ui, |ui| {
                         ui::tabs(self, ui);
                         ui::breadcrumb(self, ui);
@@ -174,5 +700,84 @@ impl eframe::App for FrameApp {
                     });
             }
         }
+
+        if self.settings_open {
+            ui::settings_window(self, ui.ctx());
+        }
+        if self.close_request.is_some() {
+            ui::close_window(self, ui.ctx());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn save_writes_active_document() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-save-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "old\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path.clone());
+        let index = app.active_doc;
+        assert_eq!(app.documents[index].path, path);
+        app.documents[index].text = "new\n".to_owned();
+        app.documents[index].dirty = true;
+        app.save_active();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(!app.documents[index].dirty);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn relative_build_paths_resolve_from_root() {
+        let root = Path::new("D:/Projects/GNSS_Software");
+        assert_eq!(
+            resolve_path(root, "build/kit"),
+            PathBuf::from("D:/Projects/GNSS_Software").join("build/kit")
+        );
+        assert_eq!(
+            resolve_path(root, "D:/absolute/kit"),
+            PathBuf::from("D:/absolute/kit")
+        );
+    }
+
+    #[test]
+    fn dirty_tab_asks_before_closing() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-close-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "x\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path);
+        let index = app.active_doc;
+        app.documents[index].dirty = true;
+        app.close_doc(index);
+        assert_eq!(app.close_request, Some(index));
+        app.confirm_close(false);
+        assert!(app.documents.is_empty());
+        assert!(app.close_request.is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }

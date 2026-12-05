@@ -231,7 +231,7 @@ pub fn highlight(text: &str, lang: Lang) -> egui::text::LayoutJob {
     job
 }
 
-pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line: &mut usize) {
+pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line: &mut usize) -> bool {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
 
@@ -275,6 +275,7 @@ pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line:
                 Pos2::new(rect.left() + TEXT_LEFT, rect.top()),
                 egui::vec2(width - TEXT_LEFT, height),
             );
+            let visible_rows = (height / LINE_HEIGHT).ceil().max(1.0) as usize + 1;
             ui.scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
                 ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
                 let font: FontId = theme::mono(13.0);
@@ -288,6 +289,7 @@ pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line:
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .desired_width(f32::INFINITY)
+                    .desired_rows(visible_rows)
                     .font(font)
                     .text_color(TEXT)
                     .layouter(&mut layouter)
@@ -297,8 +299,11 @@ pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line:
                     *caret_line =
                         text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
                 }
-            });
-        });
+                out.response.changed()
+            })
+            .inner
+        })
+        .inner
 }
 
 #[cfg(test)]

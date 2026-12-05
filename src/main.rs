@@ -1,6 +1,9 @@
 mod app;
+mod build;
 mod editor;
 mod model;
+mod project;
+mod settings;
 mod theme;
 mod ui;
 mod workspace;

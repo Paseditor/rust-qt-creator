@@ -1,9 +1,13 @@
+use std::path::PathBuf;
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind,
+    UiBuilder, Vec2,
 };
 
-use crate::app::{FrameApp, Screen};
+use crate::app::{BuildState, FrameApp, Screen};
 use crate::model::{FileKind, Mode};
+use crate::settings::Kit;
 use crate::theme::*;
 
 fn svg(ui: &egui::Ui, center: Pos2, size: egui::Vec2, uri: &'static str, bytes: &'static [u8]) {
@@ -19,8 +23,30 @@ fn modes_width(mode: Mode) -> f32 {
     }
 }
 
+fn kit_short(kit: Option<&Kit>) -> String {
+    let Some(kit) = kit else {
+        return "Комплект не выбран".to_owned();
+    };
+    let parts: Vec<&str> = kit.name.split('·').map(str::trim).collect();
+    if parts.len() >= 2 && parts[1].to_lowercase().contains("mingw") {
+        format!("{} · MinGW", parts[0])
+    } else {
+        kit.name.chars().take(28).collect()
+    }
+}
+
+fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        name.to_owned()
+    } else {
+        let mut out: String = name.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub fn header(app: &mut FrameApp, ui: &mut egui::Ui) {
-    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let (bar, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::hover());
     let p = ui.painter().clone();
@@ -130,7 +156,10 @@ fn actions(app: &mut FrameApp, ui: &mut egui::Ui, bar: &Rect) {
         "search.svg",
         include_bytes!("../assets/icons/search.svg"),
     );
-    let pill = Rect::from_min_size(Pos2::new(search.left() + 32.0, cy - 11.0), egui::vec2(54.0, 22.0));
+    let pill = Rect::from_min_size(
+        Pos2::new(search.left() + 32.0, cy - 11.0),
+        egui::vec2(54.0, 22.0),
+    );
     p.rect(
         pill,
         CornerRadius::same(4),
@@ -172,42 +201,70 @@ fn actions(app: &mut FrameApp, ui: &mut egui::Ui, bar: &Rect) {
         TEXT,
     );
 
+    let running = app.is_running();
     let pr = ui.interact(play, ui.scope_id().with("run"), Sense::click());
     if pr.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     p.rect_filled(play, CornerRadius::same(6), WHITE);
-    svg(
-        ui,
-        Pos2::new(play.left() + 18.0, cy),
-        egui::vec2(16.0, 16.0),
-        "play.svg",
-        include_bytes!("../assets/icons/play.svg"),
-    );
+    if running {
+        p.rect_filled(
+            Rect::from_center_size(Pos2::new(play.left() + 18.0, cy), egui::vec2(9.0, 9.0)),
+            CornerRadius::same(1),
+            BLACK,
+        );
+    } else {
+        svg(
+            ui,
+            Pos2::new(play.left() + 18.0, cy),
+            egui::vec2(16.0, 16.0),
+            "play.svg",
+            include_bytes!("../assets/icons/play.svg"),
+        );
+    }
     p.text(
         Pos2::new(play.left() + 34.0, cy),
         Align2::LEFT_CENTER,
-        "Запустить",
+        if running { "Стоп" } else { "Запустить" },
         golos_medium(12.0),
         BLACK,
     );
 
     if br.clicked() {
-        app.status = "Сборка…".to_owned();
+        app.start_build();
     }
     if pr.clicked() {
-        app.status = "Запуск…".to_owned();
+        if running {
+            app.stop_run();
+        } else {
+            app.start_run();
+        }
     }
 }
 
 pub fn start_screen(app: &mut FrameApp, ui: &mut egui::Ui) {
     let area = ui.max_rect();
     let p = ui.painter().clone();
+    let recents: Vec<(String, PathBuf)> = app
+        .settings
+        .recents
+        .iter()
+        .map(|r| (r.name.clone(), r.path.clone()))
+        .collect();
+
     let w = 480.0;
     let heading = 20.0;
     let gap = 12.0;
     let card_h = 60.0;
-    let total = heading + gap + card_h;
+    let card_gap = 8.0;
+    let button_h = 40.0;
+    let error_h = if app.start_error.is_some() { 26.0 } else { 0.0 };
+    let cards_h = if recents.is_empty() {
+        card_h
+    } else {
+        recents.len() as f32 * (card_h + card_gap) - card_gap
+    };
+    let total = heading + gap + cards_h + gap + button_h + error_h;
     let x = area.center().x - w / 2.0;
     let y = area.center().y - total / 2.0 + 4.0;
 
@@ -219,46 +276,16 @@ pub fn start_screen(app: &mut FrameApp, ui: &mut egui::Ui) {
         TEXT,
     );
 
-    let card = Rect::from_min_size(Pos2::new(x, y + heading + gap), egui::vec2(w, card_h));
-    let resp = ui.interact(card, ui.scope_id().with("recent"), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    p.rect_filled(
-        card,
-        CornerRadius::same(6),
-        if resp.hovered() { SELECT } else { PANEL },
-    );
-    p.rect_stroke(
-        card,
-        CornerRadius::same(6),
-        Stroke::new(1.0, LINE),
-        StrokeKind::Inside,
-    );
-
-    if let Some(recent) = app.recent.first() {
-        p.text(
-            Pos2::new(card.left() + 14.0, card.top() + 14.0),
-            Align2::LEFT_TOP,
-            &recent.name,
-            mono_medium(14.0),
-            TEXT,
+    let mut cy = y + heading + gap;
+    if recents.is_empty() {
+        let card = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, card_h));
+        p.rect_filled(card, CornerRadius::same(6), PANEL);
+        p.rect_stroke(
+            card,
+            CornerRadius::same(6),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
         );
-        p.text(
-            Pos2::new(card.left() + 14.0, card.top() + 33.0),
-            Align2::LEFT_TOP,
-            &recent.path,
-            mono(12.0),
-            QUIET,
-        );
-        p.text(
-            Pos2::new(card.right() - 14.0, card.center().y),
-            Align2::RIGHT_CENTER,
-            "Открыть",
-            golos_medium(12.0),
-            AMBER,
-        );
-    } else {
         p.text(
             card.center(),
             Align2::CENTER_CENTER,
@@ -266,23 +293,117 @@ pub fn start_screen(app: &mut FrameApp, ui: &mut egui::Ui) {
             golos_medium(12.0),
             QUIET,
         );
+        cy += card_h + gap;
+    } else {
+        for (index, (name, path)) in recents.iter().enumerate() {
+            let card = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, card_h));
+            let resp = ui.interact(
+                card,
+                ui.scope_id().with(("recent", index)),
+                Sense::click(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.rect_filled(
+                card,
+                CornerRadius::same(6),
+                if resp.hovered() { SELECT } else { PANEL },
+            );
+            p.rect_stroke(
+                card,
+                CornerRadius::same(6),
+                Stroke::new(1.0, LINE),
+                StrokeKind::Inside,
+            );
+            p.text(
+                Pos2::new(card.left() + 14.0, card.top() + 14.0),
+                Align2::LEFT_TOP,
+                short_name(name, 42),
+                mono_medium(14.0),
+                TEXT,
+            );
+            p.text(
+                Pos2::new(card.left() + 14.0, card.top() + 33.0),
+                Align2::LEFT_TOP,
+                short_name(&path.display().to_string(), 58),
+                mono(12.0),
+                QUIET,
+            );
+            p.text(
+                Pos2::new(card.right() - 14.0, card.center().y),
+                Align2::RIGHT_CENTER,
+                if path.is_dir() { "Открыть" } else { "Нет папки" },
+                golos_medium(12.0),
+                AMBER,
+            );
+            if resp.clicked() && path.is_dir() {
+                app.open_project(path.clone());
+            }
+            cy += card_h + card_gap;
+        }
+        cy += gap - card_gap;
     }
 
-    if resp.clicked() && !app.recent.is_empty() {
-        app.open_project();
+    let open = Rect::from_min_size(Pos2::new(x, cy), egui::vec2(w, button_h));
+    let open_resp = ui.interact(open, ui.scope_id().with("open-project"), Sense::click());
+    if open_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.rect_filled(
+        open,
+        CornerRadius::same(6),
+        if open_resp.hovered() { SELECT } else { PANEL },
+    );
+    p.rect_stroke(
+        open,
+        CornerRadius::same(6),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    svg(
+        ui,
+        Pos2::new(open.left() + 22.0, open.center().y),
+        egui::vec2(14.0, 14.0),
+        "folder.svg",
+        include_bytes!("../assets/icons/folder.svg"),
+    );
+    p.text(
+        Pos2::new(open.left() + 38.0, open.center().y),
+        Align2::LEFT_CENTER,
+        "Открыть проект…",
+        golos_medium(12.0),
+        TEXT,
+    );
+    p.text(
+        Pos2::new(open.right() - 14.0, open.center().y),
+        Align2::RIGHT_CENTER,
+        "Ctrl O",
+        mono(10.0),
+        QUIET,
+    );
+    if open_resp.clicked() {
+        app.pick_project();
+    }
+
+    if let Some(error) = &app.start_error {
+        p.text(
+            Pos2::new(x, open.bottom() + 10.0),
+            Align2::LEFT_TOP,
+            short_name(error, 80),
+            mono(11.0),
+            ERROR,
+        );
     }
 }
 
 pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
-    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let (bar, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(bar, 0, TOP);
-    p.line_segment(
-        [bar.left_top(), bar.right_top()],
-        Stroke::new(1.0, LINE),
-    );
+    p.line_segment([bar.left_top(), bar.right_top()], Stroke::new(1.0, LINE));
     let cy = bar.center().y;
 
     svg(
@@ -292,42 +413,97 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
         "branch.svg",
         include_bytes!("../assets/icons/branch.svg"),
     );
+    let branch = if app
+        .project
+        .as_ref()
+        .map(|p| p.root.join(".git").exists())
+        .unwrap_or(false)
+    {
+        "main"
+    } else {
+        "—"
+    };
     p.text(
         Pos2::new(bar.left() + 30.0, cy),
         Align2::LEFT_CENTER,
-        "main",
+        branch,
         mono(12.0),
         QUIET,
     );
     p.line_segment(
         [
-            Pos2::new(bar.left() + 56.0, cy),
-            Pos2::new(bar.left() + 68.0, cy),
+            Pos2::new(bar.left() + 58.0, cy),
+            Pos2::new(bar.left() + 70.0, cy),
         ],
         Stroke::new(1.0, LINE),
     );
-    svg(
-        ui,
-        Pos2::new(bar.left() + 76.5, cy),
-        egui::vec2(13.0, 13.0),
-        "check.svg",
-        include_bytes!("../assets/icons/check.svg"),
-    );
+
+    if app.build_state == BuildState::Failed {
+        p.circle_filled(Pos2::new(bar.left() + 80.0, cy), 4.0, ERROR);
+    } else {
+        svg(
+            ui,
+            Pos2::new(bar.left() + 80.0, cy),
+            egui::vec2(13.0, 13.0),
+            "check.svg",
+            include_bytes!("../assets/icons/check.svg"),
+        );
+    }
     p.text(
-        Pos2::new(bar.left() + 89.0, cy),
+        Pos2::new(bar.left() + 92.0, cy),
         Align2::LEFT_CENTER,
-        &app.status,
+        app.build_state.label(),
         mono(12.0),
-        QUIET,
+        if app.build_state == BuildState::Failed {
+            ERROR
+        } else {
+            QUIET
+        },
     );
 
+    let console_btn = Rect::from_min_size(
+        Pos2::new(bar.left() + 170.0, cy - 11.0),
+        egui::vec2(62.0, 22.0),
+    );
+    let kit_btn = Rect::from_min_size(
+        Pos2::new(bar.left() + 240.0, cy - 11.0),
+        egui::vec2(72.0, 22.0),
+    );
+    for (rect, label, active) in [
+        (console_btn, "Консоль", app.console_visible),
+        (kit_btn, "Комплект", app.settings_open),
+    ] {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("status", label)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            golos_medium(11.0),
+            if active { AMBER } else { QUIET },
+        );
+        if resp.clicked() {
+            match label {
+                "Консоль" => app.console_visible = !app.console_visible,
+                _ => app.open_settings(),
+            }
+        }
+    }
+
     let lang = app.mode.language();
-    let pos = match app.mode {
-        Mode::Cpp => format!("Стр {}, стлб 5", app.caret_line),
-        Mode::Qml => "Стр 14, стлб 9".to_owned(),
-        Mode::Widgets => "420 × 260".to_owned(),
-    };
-    let right = format!("Qt 6.8 · Debug    {lang}    UTF-8    {pos}");
+    let pos = app
+        .documents
+        .get(app.active_doc)
+        .map(|d| format!("Стр {}, стлб 1", d.caret_line))
+        .unwrap_or_default();
+    let kit = kit_short(app.settings.kit.as_ref());
+    let right = format!("{kit} · Debug    {lang}    UTF-8    {pos}");
     p.text(
         Pos2::new(bar.right() - 12.0, cy),
         Align2::RIGHT_CENTER,
@@ -341,11 +517,9 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
     let Some(project) = app.project.as_ref() else {
         return;
     };
-    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-    let (full, _) = ui.allocate_exact_size(
-        egui::vec2(224.0, ui.available_height()),
-        Sense::hover(),
-    );
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let (full, _) =
+        ui.allocate_exact_size(egui::vec2(224.0, ui.available_height()), Sense::hover());
     let p = ui.painter().clone();
 
     p.text(
@@ -356,120 +530,128 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
         TEXT,
     );
 
-    let rows: Vec<(usize, String, FileKind, String)> = project
+    let rows: Vec<(usize, PathBuf, String, FileKind, bool)> = project
         .rows()
         .into_iter()
-        .map(|(indent, node)| (indent, node.name.clone(), node.kind, node.path.clone()))
+        .map(|(indent, node)| {
+            (
+                indent,
+                node.path.clone(),
+                node.name.clone(),
+                node.kind,
+                node.expanded,
+            )
+        })
         .collect();
-    let active_path = app.active_path().map(|s| s.to_owned());
-    let mut y = full.top() + 12.0 + 32.0 + 2.0;
+    let active_path = app.documents.get(app.active_doc).map(|d| d.path.clone());
+    let dirty: Vec<PathBuf> = app
+        .documents
+        .iter()
+        .filter(|d| d.dirty)
+        .map(|d| d.path.clone())
+        .collect();
 
-    for (indent, name, kind, path) in rows {
-        let row = Rect::from_min_size(Pos2::new(full.left() + 8.0, y), egui::vec2(208.0, 30.0));
-        let selected = active_path.as_deref() == Some(path.as_str());
-        let resp = ui.interact(row, ui.scope_id().with(("tree", path.as_str())), Sense::click());
-        if resp.hovered() && kind != FileKind::Folder {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if selected {
-            p.rect_filled(row, CornerRadius::same(6), SELECT);
-        }
+    let tree_rect = Rect::from_min_max(
+        Pos2::new(full.left(), full.top() + 44.0),
+        Pos2::new(full.right(), full.bottom() - 40.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(tree_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for (indent, path, name, kind, expanded) in rows {
+                    let (row, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 30.0),
+                        Sense::click(),
+                    );
+                    let selected = active_path.as_deref() == Some(path.as_path());
+                    let is_folder = kind == FileKind::Folder;
+                    if resp.hovered() && !is_folder {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let bg = Rect::from_min_size(
+                        Pos2::new(row.left() + 8.0, row.top()),
+                        Vec2::new((row.width() - 16.0).max(0.0), 30.0),
+                    );
+                    let fill = if selected {
+                        SELECT
+                    } else if resp.hovered() {
+                        PANEL
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(bg, CornerRadius::same(6), fill);
+                    }
 
-        let text_x = full.left() + 8.0 + if indent == 0 { 8.0 } else { 24.0 };
-        if kind == FileKind::Folder {
-            svg(
-                ui,
-                Pos2::new(text_x + 6.0, row.center().y),
-                egui::vec2(12.0, 12.0),
-                "down.svg",
-                include_bytes!("../assets/icons/down.svg"),
-            );
-            svg(
-                ui,
-                Pos2::new(text_x + 27.0, row.center().y),
-                egui::vec2(14.0, 14.0),
-                "folder.svg",
-                include_bytes!("../assets/icons/folder.svg"),
-            );
-            p.text(
-                Pos2::new(text_x + 42.0, row.center().y),
-                Align2::LEFT_CENTER,
-                &name,
-                mono(12.0),
-                SUB,
-            );
-        } else {
-            let badge_color = if selected { AMBER } else { QUIET };
-            let name_color = if selected { TEXT } else { SUB };
-            p.text(
-                Pos2::new(text_x + 11.0, row.center().y),
-                Align2::CENTER_CENTER,
-                kind.badge(),
-                mono_medium(10.0),
-                badge_color,
-            );
-            p.text(
-                Pos2::new(text_x + 30.0, row.center().y),
-                Align2::LEFT_CENTER,
-                &name,
-                mono(12.0),
-                name_color,
-            );
-        }
+                    let text_x = row.left() + 8.0 + indent as f32 * 16.0 + 8.0;
+                    let painter = ui.painter().clone();
+                    if is_folder {
+                        let icon = if expanded { "down.svg" } else { "chevron.svg" };
+                        let bytes: &'static [u8] = if expanded {
+                            include_bytes!("../assets/icons/down.svg")
+                        } else {
+                            include_bytes!("../assets/icons/chevron.svg")
+                        };
+                        svg(
+                            ui,
+                            Pos2::new(text_x + 6.0, row.center().y),
+                            Vec2::new(12.0, 12.0),
+                            icon,
+                            bytes,
+                        );
+                        svg(
+                            ui,
+                            Pos2::new(text_x + 27.0, row.center().y),
+                            Vec2::new(14.0, 14.0),
+                            "folder.svg",
+                            include_bytes!("../assets/icons/folder.svg"),
+                        );
+                        painter.text(
+                            Pos2::new(text_x + 42.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            short_name(&name, 22),
+                            mono(12.0),
+                            SUB,
+                        );
+                    } else {
+                        let badge = kind.badge();
+                        painter.text(
+                            Pos2::new(text_x + 11.0, row.center().y),
+                            Align2::CENTER_CENTER,
+                            badge,
+                            mono_medium(if badge.len() > 2 { 8.0 } else { 10.0 }),
+                            if selected { AMBER } else { QUIET },
+                        );
+                        painter.text(
+                            Pos2::new(text_x + 30.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            short_name(&name, 20),
+                            mono(12.0),
+                            if selected { TEXT } else { SUB },
+                        );
+                        if dirty.contains(&path) {
+                            painter.circle_filled(
+                                Pos2::new(row.right() - 18.0, row.center().y),
+                                2.5,
+                                AMBER,
+                            );
+                        }
+                    }
 
-        if resp.clicked() && kind != FileKind::Folder {
-            app.open_file(&path);
-        }
-        y += 30.0;
-    }
+                    if resp.clicked() {
+                        if is_folder {
+                            app.toggle_folder(&path);
+                        } else {
+                            app.open_file(path);
+                        }
+                    }
+                }
+            });
+    });
 
-    if app.mode == Mode::Widgets {
-        let palette_top = full.top() + 356.0;
-        p.line_segment(
-            [
-                Pos2::new(full.left() + 8.0, palette_top),
-                Pos2::new(full.left() + 216.0, palette_top),
-            ],
-            Stroke::new(1.0, LINE),
-        );
-        p.text(
-            Pos2::new(full.left() + 16.0, palette_top + 17.0),
-            Align2::LEFT_CENTER,
-            "Добавить виджет",
-            golos_medium(12.0),
-            SUB,
-        );
-        let items = ["QLabel", "QComboBox", "QLineEdit", "QPushButton", "QCheckBox"];
-        let mut py = palette_top + 41.0;
-        for label in items {
-            let rect = Rect::from_min_size(Pos2::new(full.left() + 8.0, py), egui::vec2(208.0, 28.0));
-            let resp = ui.interact(rect, ui.scope_id().with(("pal", label)), Sense::click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                p.rect_filled(rect, CornerRadius::same(6), SELECT);
-            }
-            let cx = rect.left() + 14.0;
-            let cy = rect.center().y;
-            p.line_segment(
-                [Pos2::new(cx - 5.0, cy), Pos2::new(cx + 5.0, cy)],
-                Stroke::new(1.0, QUIET),
-            );
-            p.line_segment(
-                [Pos2::new(cx, cy - 5.0), Pos2::new(cx, cy + 5.0)],
-                Stroke::new(1.0, QUIET),
-            );
-            p.text(
-                Pos2::new(rect.left() + 28.0, cy),
-                Align2::LEFT_CENTER,
-                label,
-                mono(12.0),
-                SUB,
-            );
-            py += 32.0;
-        }
-    }
-
-    let footer_y = full.bottom() - 25.0;
+    let footer_y = full.bottom() - 40.0;
     p.line_segment(
         [
             Pos2::new(full.left() + 8.0, footer_y),
@@ -477,24 +659,39 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0, LINE),
     );
+    let footer = Rect::from_min_size(
+        Pos2::new(full.left(), footer_y),
+        Vec2::new(full.width(), 40.0),
+    );
+    let footer_resp = ui.interact(
+        footer,
+        ui.scope_id().with("kit-footer"),
+        Sense::click(),
+    );
+    if footer_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     svg(
         ui,
-        Pos2::new(full.left() + 18.5, footer_y + 17.0),
-        egui::vec2(5.0, 5.0),
+        Pos2::new(full.left() + 18.5, footer.center().y),
+        Vec2::new(5.0, 5.0),
         "config-dot.svg",
         include_bytes!("../assets/icons/config-dot.svg"),
     );
     p.text(
-        Pos2::new(full.left() + 29.0, footer_y + 17.0),
+        Pos2::new(full.left() + 29.0, footer.center().y),
         Align2::LEFT_CENTER,
-        "Desktop · Qt 6.8",
+        short_name(&kit_short(app.settings.kit.as_ref()), 24),
         mono(12.0),
-        SUB,
+        if footer_resp.hovered() { TEXT } else { SUB },
     );
+    if footer_resp.clicked() {
+        app.open_settings();
+    }
 }
 
 pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
-    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let (bar, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
     let full = bar;
@@ -509,10 +706,17 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
     let mut clicked = None;
     let mut close = None;
 
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let active = i == app.active_tab;
-        let title_w = tab.title.chars().count() as f32 * 7.2;
-        let w = 12.0 + 12.0 + 8.0 + title_w + if active { 8.0 + 12.0 } else { 0.0 } + 12.0;
+    for (i, doc) in app.documents.iter().enumerate() {
+        let active = i == app.active_doc;
+        let title_w = doc.title.chars().count() as f32 * 7.2;
+        let badge_w = (doc.kind.badge().chars().count() as f32 * 6.0).max(12.0);
+        let mut w = 12.0 + badge_w + 8.0 + title_w + 12.0;
+        if active {
+            w += 8.0 + 12.0;
+        }
+        if doc.dirty {
+            w += 10.0;
+        }
         let r = Rect::from_min_size(Pos2::new(x, full.top()), egui::vec2(w, 44.0));
         let resp = ui.interact(r, ui.scope_id().with(("tab", i)), Sense::click());
         if resp.hovered() {
@@ -531,19 +735,22 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
                 BG,
             );
             p.text(
-                Pos2::new(r.left() + 18.0, r.center().y),
+                Pos2::new(r.left() + 12.0 + badge_w / 2.0, r.center().y),
                 Align2::CENTER_CENTER,
-                tab.kind.badge(),
-                mono_medium(10.0),
+                doc.kind.badge(),
+                mono_medium(if doc.kind.badge().len() > 2 { 8.0 } else { 10.0 }),
                 AMBER,
             );
             p.text(
-                Pos2::new(r.left() + 32.0, r.center().y),
+                Pos2::new(r.left() + 20.0 + badge_w, r.center().y),
                 Align2::LEFT_CENTER,
-                &tab.title,
+                &doc.title,
                 mono_medium(12.0),
                 TEXT,
             );
+            if doc.dirty {
+                p.circle_filled(Pos2::new(r.right() - 40.0, r.center().y), 2.5, AMBER);
+            }
             let close_center = Pos2::new(r.right() - 18.0, r.center().y);
             svg(
                 ui,
@@ -565,19 +772,22 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
             }
         } else {
             p.text(
-                Pos2::new(r.left() + 18.0, r.center().y),
+                Pos2::new(r.left() + 12.0 + badge_w / 2.0, r.center().y),
                 Align2::CENTER_CENTER,
-                tab.kind.badge(),
-                mono_medium(10.0),
+                doc.kind.badge(),
+                mono_medium(if doc.kind.badge().len() > 2 { 8.0 } else { 10.0 }),
                 QUIET,
             );
             p.text(
-                Pos2::new(r.left() + 32.0, r.center().y),
+                Pos2::new(r.left() + 20.0 + badge_w, r.center().y),
                 Align2::LEFT_CENTER,
-                &tab.title,
+                &doc.title,
                 mono_medium(12.0),
                 SUB,
             );
+            if doc.dirty {
+                p.circle_filled(Pos2::new(r.right() - 12.0, r.center().y), 2.5, AMBER);
+            }
         }
 
         if resp.clicked() {
@@ -587,11 +797,13 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
 
     if let Some(i) = clicked {
-        let path = app.tabs[i].path.clone();
-        app.open_file(&path);
+        app.active_doc = i;
+        if let Some(doc) = app.documents.get(i) {
+            app.mode = doc.kind.mode();
+        }
     }
     if let Some(i) = close {
-        app.close_tab(i);
+        app.close_doc(i);
     }
 
     svg(
@@ -604,7 +816,7 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
 }
 
 pub fn breadcrumb(app: &mut FrameApp, ui: &mut egui::Ui) {
-    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
     let (bar, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
     let full = bar;
@@ -615,13 +827,28 @@ pub fn breadcrumb(app: &mut FrameApp, ui: &mut egui::Ui) {
         Stroke::new(1.0, LINE),
     );
 
-    let (path, kind) = app
-        .active_tab()
-        .map(|t| (t.path.clone(), t.kind))
-        .unwrap_or((String::new(), FileKind::Cpp));
-    let (parent, name) = match path.rsplit_once('/') {
+    let doc = app.documents.get(app.active_doc);
+    let (relative, _kind) = doc
+        .map(|d| {
+            let rel = app
+                .project
+                .as_ref()
+                .map(|p| p.relative(&d.path))
+                .unwrap_or_else(|| d.path.display().to_string());
+            (rel, d.kind)
+        })
+        .unwrap_or_else(|| {
+            (
+                app.project
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default(),
+                FileKind::Text,
+            )
+        });
+    let (parent, name) = match relative.rsplit_once('/') {
         Some((parent, name)) => (parent.to_owned(), name.to_owned()),
-        None => (String::new(), path.clone()),
+        None => (String::new(), relative.clone()),
     };
 
     let cy = bar.center().y;
@@ -630,11 +857,11 @@ pub fn breadcrumb(app: &mut FrameApp, ui: &mut egui::Ui) {
         p.text(
             Pos2::new(x, cy),
             Align2::LEFT_CENTER,
-            &parent,
+            short_name(&parent, 36),
             mono(12.0),
             QUIET,
         );
-        let parent_w = parent.chars().count() as f32 * 7.2;
+        let parent_w = parent.chars().count().min(36) as f32 * 7.2;
         svg(
             ui,
             Pos2::new(x + parent_w + 14.0, cy),
@@ -651,35 +878,199 @@ pub fn breadcrumb(app: &mut FrameApp, ui: &mut egui::Ui) {
         mono_medium(12.0),
         SUB,
     );
+    p.text(
+        Pos2::new(bar.right() - 16.0, cy),
+        Align2::RIGHT_CENTER,
+        app.mode.short_label(),
+        mono(11.0),
+        QUIET,
+    );
+}
 
-    match app.mode {
-        Mode::Qml => {
-            let label = "Скрыть предпросмотр";
-            let label_w = label.chars().count() as f32 * 7.0;
-            let bx = bar.right() - 16.0 - label_w - 26.0;
-            svg(
-                ui,
-                Pos2::new(bx + 7.0, cy),
-                egui::vec2(16.0, 16.0),
-                "layout.svg",
-                include_bytes!("../assets/icons/layout.svg"),
-            );
-            p.text(
-                Pos2::new(bx + 24.0, cy),
-                Align2::LEFT_CENTER,
-                label,
-                golos_medium(12.0),
-                SUB,
-            );
-        }
-        _ => {
-            p.text(
-                Pos2::new(bar.right() - 16.0, cy),
-                Align2::RIGHT_CENTER,
-                kind.language(),
-                mono(11.0),
-                QUIET,
-            );
-        }
+pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let (header, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(header, 0, TOP);
+    p.line_segment(
+        [header.left_bottom(), header.right_bottom()],
+        Stroke::new(1.0, LINE),
+    );
+    p.text(
+        Pos2::new(header.left() + 12.0, header.center().y),
+        Align2::LEFT_CENTER,
+        "Сборка",
+        golos_medium(12.0),
+        SUB,
+    );
+
+    let clear = Rect::from_min_size(
+        Pos2::new(header.right() - 92.0, header.center().y - 11.0),
+        Vec2::new(62.0, 22.0),
+    );
+    let close = Rect::from_min_size(
+        Pos2::new(header.right() - 26.0, header.center().y - 11.0),
+        Vec2::new(18.0, 22.0),
+    );
+    let clear_resp = ui.interact(clear, ui.scope_id().with("console-clear"), Sense::click());
+    if clear_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    p.text(
+        clear.center(),
+        Align2::CENTER_CENTER,
+        "Очистить",
+        golos_medium(11.0),
+        if clear_resp.hovered() { TEXT } else { QUIET },
+    );
+    let close_resp = ui.interact(close, ui.scope_id().with("console-close"), Sense::click());
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        golos_medium(14.0),
+        if close_resp.hovered() { TEXT } else { QUIET },
+    );
+    if clear_resp.clicked() {
+        app.clear_console();
+    }
+    if close_resp.clicked() {
+        app.console_visible = false;
+    }
+
+    if app.console.is_empty() {
+        p.text(
+            Pos2::new(header.left() + 12.0, header.bottom() + 18.0),
+            Align2::LEFT_CENTER,
+            "Нет вывода",
+            mono(11.0),
+            QUIET,
+        );
+        return;
+    }
+
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+            for line in &app.console {
+                let color = if line.starts_with("Не удалось")
+                    || line.starts_with("Ошибка")
+                    || line.starts_with("Процесс завершился")
+                    || line.contains("error:")
+                {
+                    ERROR
+                } else {
+                    SUB
+                };
+                ui.label(egui::RichText::new(line).font(mono(11.0)).color(color));
+            }
+        });
+}
+
+pub fn settings_window(app: &mut FrameApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.settings_open = false;
+    }
+    egui::Window::new("Комплект и сборка")
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .resizable(false)
+        .default_width(760.0)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Текущий комплект: {}",
+                    kit_short(app.settings.kit.as_ref())
+                ))
+                .font(golos_medium(12.0))
+                .color(QUIET),
+            );
+            ui.add_space(8.0);
+
+            let field = |ui: &mut egui::Ui, label: &str, value: &mut String| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(golos_medium(12.0))
+                        .color(SUB),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .font(mono(11.0))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.end_row();
+            };
+
+            egui::Grid::new("frame-settings")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    field(ui, "qmake", &mut app.settings_form.qmake);
+                    field(ui, "mingw32-make", &mut app.settings_form.make);
+                    field(ui, "Qt bin", &mut app.settings_form.qt_bin);
+                    field(ui, "Make bin", &mut app.settings_form.make_bin);
+                    field(ui, "Папка сборки", &mut app.settings_form.build_dir);
+                    field(ui, "Запускать", &mut app.settings_form.run_target);
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Определить автоматически").clicked() {
+                    app.auto_detect();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Сохранить").clicked() {
+                        app.save_settings();
+                    }
+                    if ui.button("Отмена").clicked() {
+                        app.settings_open = false;
+                    }
+                });
+            });
+        });
+}
+
+pub fn close_window(app: &mut FrameApp, ctx: &egui::Context) {
+    let Some(index) = app.close_request else {
+        return;
+    };
+    let title = app
+        .documents
+        .get(index)
+        .map(|d| d.title.clone())
+        .unwrap_or_default();
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.cancel_close();
+        return;
+    }
+    egui::Window::new("Несохранённые изменения")
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(format!("Сохранить «{title}» перед закрытием?"))
+                    .font(golos_medium(13.0))
+                    .color(TEXT),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Сохранить").clicked() {
+                    app.confirm_close(true);
+                }
+                if ui.button("Не сохранять").clicked() {
+                    app.confirm_close(false);
+                }
+                if ui.button("Отмена").clicked() {
+                    app.cancel_close();
+                }
+            });
+        });
 }

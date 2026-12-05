@@ -4,7 +4,8 @@ use eframe::egui::{
 
 use crate::app::FrameApp;
 use crate::editor;
-use crate::model::{Lang, Mode};
+use crate::model::{FileKind, Mode};
+use crate::project::{FileNode, Project};
 use crate::theme::*;
 
 pub fn show(app: &mut FrameApp, ui: &mut egui::Ui) {
@@ -15,39 +16,36 @@ pub fn show(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
 }
 
-fn empty_state(ui: &mut egui::Ui) {
+fn empty_state(ui: &mut egui::Ui, text: &str) {
     let r = ui.available_rect_before_wrap();
     ui.painter().text(
         r.center(),
         Align2::CENTER_CENTER,
-        "Нет открытых файлов",
+        text,
         golos_medium(13.0),
         QUIET,
     );
 }
 
 fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
-    let Some(path) = app.active_path().map(str::to_owned) else {
-        empty_state(ui);
+    let index = app.active_doc;
+    let Some(doc) = app.documents.get_mut(index) else {
+        empty_state(ui, "Нет открытых файлов");
         return;
     };
-    let lang = app.active_tab().map(|t| t.kind.lang()).unwrap_or(Lang::Cpp);
-    let Some(project) = app.project.as_mut() else {
-        return;
-    };
-    let Some(text) = project.contents.get_mut(&path) else {
-        empty_state(ui);
-        return;
-    };
-    editor::code_editor(ui, text, lang, &mut app.caret_line);
+    let lang = doc.kind.lang();
+    let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+    if changed {
+        doc.dirty = true;
+    }
 }
 
 fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
-    let Some(path) = app.active_path().map(str::to_owned) else {
-        empty_state(ui);
+    let index = app.active_doc;
+    let Some(doc) = app.documents.get_mut(index) else {
+        empty_state(ui, "Нет открытых файлов");
         return;
     };
-    let lang = app.active_tab().map(|t| t.kind.lang()).unwrap_or(Lang::Qml);
     let area = ui.available_rect_before_wrap();
     let left = Rect::from_min_size(
         area.min,
@@ -61,14 +59,13 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         [left.right_top(), left.right_bottom()],
         Stroke::new(1.0, LINE),
     );
-
-    if let Some(project) = app.project.as_mut() {
-        if let Some(text) = project.contents.get_mut(&path) {
-            ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-                editor::code_editor(ui, text, lang, &mut app.caret_line);
-            });
+    let lang = doc.kind.lang();
+    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+        if changed {
+            doc.dirty = true;
         }
-    }
+    });
     ui.scope_builder(UiBuilder::new().max_rect(right), qml_preview);
 }
 
@@ -94,7 +91,7 @@ fn qml_preview(ui: &mut egui::Ui) {
     p.text(
         Pos2::new(r.right() - 12.0, header.center().y),
         Align2::RIGHT_CENTER,
-        "800 × 480    48%",
+        "800 × 480    48%    макет",
         mono(11.0),
         QUIET,
     );
@@ -264,6 +261,71 @@ fn qml_preview(ui: &mut egui::Ui) {
 }
 
 fn widgets_body(ui: &mut egui::Ui, app: &mut FrameApp) {
+    let index = app.active_doc;
+    let is_ui = app
+        .documents
+        .get(index)
+        .map(|doc| doc.kind == FileKind::Ui)
+        .unwrap_or(false);
+    if !is_ui {
+        if let Some(path) = app.project.as_ref().and_then(first_ui) {
+            app.open_file(path);
+        }
+    }
+    let index = app.active_doc;
+    let Some(doc) = app.documents.get_mut(index) else {
+        empty_state(ui, "В проекте нет .ui-файлов");
+        return;
+    };
+    if doc.kind != FileKind::Ui {
+        empty_state(ui, "В проекте нет .ui-файлов");
+        return;
+    }
+
+    let area = ui.available_rect_before_wrap();
+    let left = Rect::from_min_size(
+        area.min,
+        Vec2::new((area.width() * 0.45).max(300.0), area.height()),
+    );
+    let right = Rect::from_min_size(
+        Pos2::new(left.right() + 1.0, area.top()),
+        Vec2::new((area.right() - left.right() - 1.0).max(240.0), area.height()),
+    );
+    ui.painter().line_segment(
+        [left.right_top(), left.right_bottom()],
+        Stroke::new(1.0, LINE),
+    );
+    let lang = doc.kind.lang();
+    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+        if changed {
+            doc.dirty = true;
+        }
+    });
+    ui.scope_builder(UiBuilder::new().max_rect(right), widgets_designer);
+}
+
+fn first_ui(project: &Project) -> Option<std::path::PathBuf> {
+    fn walk(nodes: &[FileNode], out: &mut Option<std::path::PathBuf>) {
+        for node in nodes {
+            if node.kind == FileKind::Ui {
+                *out = Some(node.path.clone());
+                return;
+            }
+            if !node.children.is_empty() {
+                walk(&node.children, out);
+                if out.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+    let mut out = None;
+    walk(&project.tree, &mut out);
+    out
+}
+
+fn widgets_designer(ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap();
     let inspector_w = 256.0;
     let canvas_w = (area.width() - inspector_w - 1.0).max(320.0);
@@ -488,10 +550,10 @@ fn widgets_body(ui: &mut egui::Ui, app: &mut FrameApp) {
         QUIET,
     );
 
-    draw_inspector(&p, inspector, app);
+    draw_inspector(&p, inspector);
 }
 
-fn draw_inspector(p: &egui::Painter, r: Rect, _app: &mut FrameApp) {
+fn draw_inspector(p: &egui::Painter, r: Rect) {
     p.rect_filled(r, 0, BG);
     p.text(
         Pos2::new(r.left() + 12.0, r.top() + 18.0),

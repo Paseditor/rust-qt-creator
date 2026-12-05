@@ -22,6 +22,8 @@ pub const BLACK: Color32 = Color32::from_rgb(0x22, 0x24, 0x21);
 pub const VIOLET: Color32 = Color32::from_rgb(0xbe, 0xb2, 0xd0);
 pub const TEAL: Color32 = Color32::from_rgb(0xa4, 0xbf, 0xc4);
 pub const GREEN: Color32 = Color32::from_rgb(0xa6, 0xc8, 0xa2);
+/// Muted terracotta for build/run errors (semantic, not decoration).
+pub const ERROR: Color32 = Color32::from_rgb(0xc9, 0x8a, 0x7a);
 
 pub const RADIUS_WINDOW: u8 = 10;
 pub const RADIUS_CONTROL: u8 = 6;
