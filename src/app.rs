@@ -481,6 +481,22 @@ impl FrameApp {
         });
     }
 
+    pub fn designer_move_widget(&mut self, direction: i8) {
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        self.with_designer_edit(|designer| {
+            let new_path = designer::move_widget(&mut designer.root, &path, direction);
+            if let Some(path) = new_path {
+                designer.selected = Some(path);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn designer_toggle_view(&mut self) {
         self.designer_gesture = None;
         self.designer_gesture_geom = None;

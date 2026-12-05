@@ -936,6 +936,7 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                 !node.is_layout
                     && (node.layout.is_some() || !node.children.is_empty())
                     && !matches!(node.class.as_str(), "QTabWidget"),
+                !node.layout_managed && node.path.len() > 1,
             )
         });
     let props_rect = Rect::from_min_max(
@@ -947,7 +948,7 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
             .id_salt("designer-properties")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let Some((name, class, props, geometry, can_layout)) = &info else {
+                let Some((name, class, props, geometry, can_layout, can_z)) = &info else {
                     ui.label(
                         egui::RichText::new("Выберите виджет")
                             .font(golos_medium(11.0))
@@ -1151,6 +1152,28 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                         app.designer_delete();
                     }
                 });
+                if *can_z {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("Выше")
+                                    .font(golos_medium(10.0)),
+                            )
+                            .clicked()
+                        {
+                            app.designer_move_widget(-1);
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("Ниже")
+                                    .font(golos_medium(10.0)),
+                            )
+                            .clicked()
+                        {
+                            app.designer_move_widget(1);
+                        }
+                    });
+                }
                 ui.label(
                     egui::RichText::new("Enter / клик вне поля — применить")
                         .font(golos_medium(9.0))

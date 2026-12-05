@@ -752,6 +752,53 @@ pub fn add_tab_page(
     Some(path)
 }
 
+pub fn move_widget(
+    root: &mut Element,
+    widget_path: &[usize],
+    direction: i8,
+) -> Option<Vec<usize>> {
+    if widget_path.len() < 2 {
+        return None;
+    }
+    let parent_path = &widget_path[..widget_path.len() - 1];
+    if node_at(root, parent_path)
+        .map(|element| element.name == "item")
+        .unwrap_or(false)
+    {
+        // Layout items are ordered by the layout, not by z-order.
+        return None;
+    }
+    let index = widget_path[widget_path.len() - 1];
+    let parent = node_at_mut(root, parent_path)?;
+    let widget_indices: Vec<usize> = parent
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| {
+            child
+                .as_element()
+                .map(|element| element.name == "widget")
+                .unwrap_or(false)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let position = widget_indices.iter().position(|&candidate| candidate == index)?;
+    let target_position = if direction < 0 {
+        position.checked_sub(1)?
+    } else {
+        if position + 1 >= widget_indices.len() {
+            return None;
+        }
+        position + 1
+    };
+    let target_index = widget_indices[target_position];
+    parent.children.swap(index, target_index);
+
+    let mut new_path = parent_path.to_vec();
+    new_path.push(target_index);
+    Some(new_path)
+}
+
 pub fn duplicate_widget(root: &mut Element, widget_path: &[usize]) -> Option<Vec<usize>> {
     if widget_path.len() < 2 {
         return None;
@@ -2416,5 +2463,31 @@ mod tests {
         let out = designer.serialize();
         assert!(out.contains("Page3"));
         assert!(out.contains("Tab 3"));
+    }
+
+    #[test]
+    fn moves_widget_z_order() {
+        const ABS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>Form</class>
+ <widget class="QWidget" name="form">
+  <widget class="QLabel" name="a">
+   <property name="geometry"><rect><x>0</x><y>0</y><width>10</width><height>10</height></rect></property>
+  </widget>
+  <widget class="QLabel" name="b">
+   <property name="geometry"><rect><x>0</x><y>0</y><width>10</width><height>10</height></rect></property>
+  </widget>
+ </widget>
+</ui>"#;
+        let mut designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), ABS.to_owned()).unwrap();
+        let a = designer.form.children[0].path.clone();
+        let b = designer.form.children[1].path.clone();
+        let moved = move_widget(&mut designer.root, &a, 1).unwrap();
+        assert_eq!(moved, b);
+        let out = designer.serialize();
+        assert!(out.find("name=\"b\"").unwrap() < out.find("name=\"a\"").unwrap());
+        assert!(move_widget(&mut designer.root, &moved, -1).is_some());
+        assert!(move_widget(&mut designer.root, &a, -1).is_none());
     }
 }
