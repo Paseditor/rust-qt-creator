@@ -70,10 +70,20 @@ src/app.rs       designer: Option<UiDesigner>, designer_view,
 ## Проверка
 
 - `colorpickerdialog.ui` (197×260, вложенные Grid/VBox, stylesheet)
-  открывается, рисуется, выбирается `pushButton_tan`, свойства видны.
+  открывается, рисуется с цветами/рамками, выбирается `pushButton_tan`,
+  свойства видны, форму можно растянуть ручками.
 - `widgethdtform.ui` (847×457, QTabWidget, вложенные лейауты) разбирается
-  без паники.
+  без паники; показывается текущая вкладка (`currentIndex`).
 - Добавление `QLineEdit` в корневой Grid создаёт `lineEdit1`, ставит
   dirty, XML-режим показывает изменённый документ.
-- `cargo test`: парсинг, set_property, add/delete, сериализация.
-- `cargo build` без предупреждений.
+- Undo/redo, дублирование, смена/разрыв лейаута, спейсеры, вкладки
+  QTabWidget и сохранение покрыты тестами.
+- `cargo test` (26 тестов) и `cargo build` без предупреждений.
+
+## Что ещё можно добавить
+
+- Signals/slots, resource/buddy/action редакторы.
+- Z-order и перетаскивание между лейаутами.
+- Точный рендер Qt-стилей и изображений из qrc.
+- Undo для правок в XML-редакторе (сейчас там undo самого TextEdit).
+
