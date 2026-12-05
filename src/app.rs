@@ -422,55 +422,81 @@ impl FrameApp {
         }
     }
 
-    pub fn designer_set_property(&mut self, name: &str, value: &str) {
+    fn with_designer_edit<F>(&mut self, edit: F)
+    where
+        F: FnOnce(&mut UiDesigner) -> bool,
+    {
         let changed = {
             let Some(designer) = &mut self.designer else {
                 return;
             };
-            let Some(selected) = designer.selected.clone() else {
-                return;
-            };
-            designer::set_property(&mut designer.root, &selected, name, value)
+            let snapshot = designer.serialize();
+            let changed = edit(designer);
+            if changed {
+                designer.undo.push(snapshot);
+                if designer.undo.len() > 100 {
+                    designer.undo.remove(0);
+                }
+                designer.redo.clear();
+            }
+            changed
         };
         if changed {
             self.refresh_designer();
         }
+    }
+
+    pub fn designer_set_property(&mut self, name: &str, value: &str) {
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        self.with_designer_edit(|designer| {
+            designer::set_property(&mut designer.root, &path, name, value)
+        });
     }
 
     pub fn designer_rename(&mut self, name: &str) {
         if name.trim().is_empty() {
             return;
         }
-        let changed = {
-            let Some(designer) = &mut self.designer else {
-                return;
-            };
-            let Some(selected) = designer.selected.clone() else {
-                return;
-            };
-            designer::rename_widget(&mut designer.root, &selected, name)
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
         };
-        if changed {
-            self.refresh_designer();
-        }
+        self.with_designer_edit(|designer| {
+            designer::rename_widget(&mut designer.root, &path, name)
+        });
     }
 
     pub fn designer_delete(&mut self) {
-        let changed = {
-            let Some(designer) = &mut self.designer else {
-                return;
-            };
-            let Some(selected) = designer.selected.clone() else {
-                return;
-            };
-            designer::delete_widget(&mut designer.root, &selected)
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
         };
-        if changed {
-            if let Some(designer) = &mut self.designer {
+        self.with_designer_edit(|designer| {
+            let changed = designer::delete_widget(&mut designer.root, &path);
+            if changed {
                 designer.selected = None;
             }
-            self.refresh_designer();
-        }
+            changed
+        });
+    }
+
+    pub fn designer_duplicate(&mut self) {
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        self.with_designer_edit(|designer| {
+            let new_path = designer::duplicate_widget(&mut designer.root, &path);
+            if let Some(new_path) = new_path {
+                designer.selected = Some(new_path);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn designer_add(&mut self, kind: WidgetKind) {
@@ -501,21 +527,21 @@ impl FrameApp {
                 None => (designer.form.path.clone(), designer.form.layout_path.clone()),
             }
         };
-        let new_path = self.designer.as_mut().and_then(|designer| {
-            designer::add_widget(
+        self.with_designer_edit(|designer| {
+            let new_path = designer::add_widget(
                 &mut designer.root,
                 &parent,
                 layout.as_deref(),
                 kind,
                 None,
-            )
-        });
-        if let Some(path) = new_path {
-            if let Some(designer) = &mut self.designer {
+            );
+            if let Some(path) = new_path {
                 designer.selected = Some(path);
+                true
+            } else {
+                false
             }
-            self.refresh_designer();
-        }
+        });
     }
 
     pub fn designer_drop(&mut self, kind: WidgetKind, pos: egui::Pos2) {
@@ -532,22 +558,87 @@ impl FrameApp {
         self.designer_add(kind);
     }
 
+    pub fn designer_undo(&mut self) {
+        let Some(mut designer) = self.designer.take() else {
+            return;
+        };
+        let Some(previous) = designer.undo.pop() else {
+            self.designer = Some(designer);
+            return;
+        };
+        let current = designer.serialize();
+        designer.redo.push(current);
+        match UiDesigner::parse(designer.path.clone(), previous) {
+            Ok(mut parsed) => {
+                parsed.selected = designer.selected.clone();
+                parsed.undo = std::mem::take(&mut designer.undo);
+                parsed.redo = std::mem::take(&mut designer.redo);
+                self.apply_designer_snapshot(parsed);
+            }
+            Err(err) => {
+                self.designer = Some(designer);
+                self.designer_error = Some(err);
+            }
+        }
+    }
+
+    pub fn designer_redo(&mut self) {
+        let Some(mut designer) = self.designer.take() else {
+            return;
+        };
+        let Some(next) = designer.redo.pop() else {
+            self.designer = Some(designer);
+            return;
+        };
+        let current = designer.serialize();
+        designer.undo.push(current);
+        match UiDesigner::parse(designer.path.clone(), next) {
+            Ok(mut parsed) => {
+                parsed.selected = designer.selected.clone();
+                parsed.undo = std::mem::take(&mut designer.undo);
+                parsed.redo = std::mem::take(&mut designer.redo);
+                self.apply_designer_snapshot(parsed);
+            }
+            Err(err) => {
+                self.designer = Some(designer);
+                self.designer_error = Some(err);
+            }
+        }
+    }
+
+    fn apply_designer_snapshot(&mut self, parsed: UiDesigner) {
+        let xml = parsed.source.clone();
+        self.designer = Some(parsed);
+        self.designer_error = None;
+        self.designer_view = DesignerView::Designer;
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            doc.text = xml;
+            doc.dirty = true;
+        }
+    }
+
     fn refresh_designer(&mut self) {
-        let Some(designer) = &self.designer else {
+        let Some(mut designer) = self.designer.take() else {
             return;
         };
         let path = designer.path.clone();
         let xml = designer.serialize();
         let selected = designer.selected.clone();
+        let undo = std::mem::take(&mut designer.undo);
+        let redo = std::mem::take(&mut designer.redo);
         match UiDesigner::parse(path, xml.clone()) {
             Ok(mut parsed) => {
                 parsed.selected = selected;
+                parsed.undo = undo;
+                parsed.redo = redo;
                 self.designer = Some(parsed);
                 self.designer_error = None;
             }
             Err(err) => {
+                self.designer = Some(designer);
                 self.designer_error = Some(err);
                 self.designer_view = DesignerView::Xml;
+                return;
             }
         }
         if let Some(doc) = self.documents.get_mut(self.active_doc) {
@@ -1125,6 +1216,26 @@ impl eframe::App for FrameApp {
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_active();
         }
+        if self.screen == Screen::Project
+            && self.mode == Mode::Widgets
+            && ui.ctx().memory(|memory| memory.focused().is_none())
+        {
+            let shift = ui.input(|i| i.modifiers.shift);
+            if ctrl && shift && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+                self.designer_redo();
+            } else if ctrl && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+                self.designer_undo();
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::Y)) {
+                self.designer_redo();
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::D)) {
+                self.designer_duplicate();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                self.designer_delete();
+            }
+        }
 
         egui::Panel::top("header")
             .default_size(52.0)
@@ -1277,6 +1388,44 @@ mod tests {
         app.confirm_close(false);
         assert!(app.documents.is_empty());
         assert!(app.close_request.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn designer_undo_redo_roundtrip() {
+        const UI: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>Form</class>
+ <widget class="QDialog" name="form">
+  <property name="windowTitle"><string>Old</string></property>
+  <layout class="QVBoxLayout" name="verticalLayout">
+   <item><widget class="QPushButton" name="button"/></item>
+  </layout>
+ </widget>
+</ui>"#;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-designer-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("form.ui");
+        fs::write(&path, UI).unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path);
+        app.ensure_designer();
+        let root = app.designer.as_ref().unwrap().form.path.clone();
+        app.designer_select(root);
+        app.designer_set_property("windowTitle", "First");
+        assert!(app.documents[app.active_doc].text.contains("First"));
+        app.designer_undo();
+        assert!(!app.documents[app.active_doc].text.contains("First"));
+        app.designer_redo();
+        assert!(app.documents[app.active_doc].text.contains("First"));
         let _ = fs::remove_dir_all(dir);
     }
 }

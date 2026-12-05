@@ -670,6 +670,27 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                     return;
                 };
                 ui.label(egui::RichText::new(class).font(mono(10.0)).color(QUIET));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new("Отменить")
+                                .font(golos_medium(10.0)),
+                        )
+                        .clicked()
+                    {
+                        app.designer_undo();
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new("Повторить")
+                                .font(golos_medium(10.0)),
+                        )
+                        .clicked()
+                    {
+                        app.designer_redo();
+                    }
+                });
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("objectName")
@@ -687,7 +708,26 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                 }
                 ui.add_space(6.0);
                 for (property, value) in props {
-                    if property == "geometry" || property == "styleSheet" {
+                    if property == "geometry" {
+                        continue;
+                    }
+                    if property == "styleSheet" {
+                        ui.label(
+                            egui::RichText::new("styleSheet")
+                                .font(golos_medium(11.0))
+                                .color(SUB),
+                        );
+                        let mut text = value.clone();
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(mono(9.0))
+                                .desired_rows(6)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.lost_focus() {
+                            app.designer_set_property("styleSheet", &text);
+                        }
+                        ui.add_space(4.0);
                         continue;
                     }
                     if value == "true" || value == "false" {
@@ -705,11 +745,22 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                                 .color(SUB),
                         );
                         let mut text = value.clone();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut text)
-                                .font(mono(10.0))
-                                .desired_width(f32::INFINITY),
-                        );
+                        let multiline = property == "text"
+                            && matches!(class.as_str(), "QTextEdit" | "QPlainTextEdit");
+                        let resp = if multiline {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(mono(10.0))
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY),
+                            )
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .font(mono(10.0))
+                                    .desired_width(f32::INFINITY),
+                            )
+                        };
                         if resp.lost_focus() {
                             app.designer_set_property(property, &text);
                         }
@@ -759,16 +810,27 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                         }
                     });
                 ui.add_space(8.0);
-                if ui
-                    .button(
-                        egui::RichText::new("Удалить виджет")
-                            .font(golos_medium(11.0))
-                            .color(ERROR),
-                    )
-                    .clicked()
-                {
-                    app.designer_delete();
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new("Дублировать")
+                                .font(golos_medium(10.0)),
+                        )
+                        .clicked()
+                    {
+                        app.designer_duplicate();
+                    }
+                    if ui
+                        .button(
+                            egui::RichText::new("Удалить")
+                                .font(golos_medium(10.0))
+                                .color(ERROR),
+                        )
+                        .clicked()
+                    {
+                        app.designer_delete();
+                    }
+                });
                 ui.label(
                     egui::RichText::new("Enter / клик вне поля — применить")
                         .font(golos_medium(9.0))

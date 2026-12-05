@@ -119,6 +119,8 @@ pub struct UiDesigner {
     pub class_name: String,
     pub source: String,
     pub selected: Option<Vec<usize>>,
+    pub undo: Vec<String>,
+    pub redo: Vec<String>,
 }
 
 impl UiDesigner {
@@ -147,6 +149,8 @@ impl UiDesigner {
             class_name,
             source,
             selected: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         })
     }
 
@@ -553,6 +557,65 @@ pub fn delete_widget(root: &mut Element, widget_path: &[usize]) -> bool {
         remove_child(root, &widget_path[..widget_path.len() - 1])
     } else {
         remove_child(root, widget_path)
+    }
+}
+
+pub fn duplicate_widget(root: &mut Element, widget_path: &[usize]) -> Option<Vec<usize>> {
+    if widget_path.len() < 2 {
+        return None;
+    }
+    let parent_path = &widget_path[..widget_path.len() - 1];
+    let parent_is_item = node_at(root, parent_path)
+        .map(|element| element.name == "item")
+        .unwrap_or(false);
+    let class = node_at(root, widget_path)?
+        .attributes
+        .get("class")
+        .cloned()
+        .unwrap_or_default();
+    let new_name = unique_name(root, &class);
+
+    if parent_is_item {
+        let mut item = node_at(root, parent_path)?.clone();
+        let child_index = item
+            .children
+            .iter()
+            .position(|child| {
+                child
+                    .as_element()
+                    .map(|element| element.name == "widget")
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0);
+        if let Some(widget) = item
+            .children
+            .get_mut(child_index)
+            .and_then(XMLNode::as_mut_element)
+        {
+            widget
+                .attributes
+                .insert("name".to_owned(), new_name.clone());
+        }
+        let layout_path = &parent_path[..parent_path.len() - 1];
+        let layout = node_at_mut(root, layout_path)?;
+        let insert_at = parent_path.last()? + 1;
+        layout
+            .children
+            .insert(insert_at, XMLNode::Element(item));
+        let mut new_path = layout_path.to_vec();
+        new_path.push(insert_at);
+        new_path.push(child_index);
+        Some(new_path)
+    } else {
+        let mut copy = node_at(root, widget_path)?.clone();
+        copy.attributes
+            .insert("name".to_owned(), new_name.clone());
+        let parent = node_at_mut(root, parent_path)?;
+        let insert_at = widget_path.last()? + 1;
+        parent.children.insert(insert_at, XMLNode::Element(copy));
+        let mut new_path = parent_path.to_vec();
+        new_path.push(insert_at);
+        Some(new_path)
     }
 }
 
@@ -1381,5 +1444,20 @@ mod tests {
         assert!(delete_widget(&mut designer.root, &path));
         let out = designer.serialize();
         assert!(!out.contains("QLineEdit"));
+    }
+
+    #[test]
+    fn duplicates_widget() {
+        let mut designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SAMPLE.to_owned()).unwrap();
+        let path = widget_paths(&designer)
+            .into_iter()
+            .find(|(_, name, _, _)| name == "connectButton")
+            .map(|(path, _, _, _)| path)
+            .unwrap();
+        let new_path = duplicate_widget(&mut designer.root, &path).unwrap();
+        let out = designer.serialize();
+        assert!(out.contains("pushButton1"));
+        assert_ne!(new_path, path);
     }
 }
