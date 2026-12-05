@@ -674,57 +674,72 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
             golos_medium(12.0),
             SUB,
         );
-        let mut y = palette_top + 40.0;
-        for kind in crate::designer::WidgetKind::all() {
-            let rect = Rect::from_min_size(
-                Pos2::new(full.left() + 8.0, y),
-                Vec2::new(208.0, 28.0),
-            );
-            let resp = ui.interact(
-                rect,
-                ui.scope_id().with(("palette", kind.label())),
-                Sense::click_and_drag(),
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(if resp.dragged() {
-                    CursorIcon::Grabbing
-                } else {
-                    CursorIcon::Grab
+        let list_rect = Rect::from_min_max(
+            Pos2::new(full.left(), palette_top + 40.0),
+            Pos2::new(full.right(), full.bottom() - 40.0),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("designer-palette")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for kind in crate::designer::WidgetKind::all() {
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 30.0),
+                            Sense::hover(),
+                        );
+                        let rect = Rect::from_min_size(
+                            Pos2::new(row.left() + 8.0, row.top()),
+                            Vec2::new(208.0, 28.0),
+                        );
+                        let resp = ui.interact(
+                            rect,
+                            ui.scope_id().with(("palette", kind.label())),
+                            Sense::click_and_drag(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(if resp.dragged() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Grab
+                            });
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), SELECT);
+                        }
+                        if resp.drag_started() {
+                            app.designer_drag = Some(kind);
+                        }
+                        let cx = rect.left() + 14.0;
+                        let cy = rect.center().y;
+                        let painter = ui.painter();
+                        painter.line_segment(
+                            [Pos2::new(cx - 5.0, cy), Pos2::new(cx + 5.0, cy)],
+                            Stroke::new(1.0, QUIET),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(cx, cy - 5.0), Pos2::new(cx, cy + 5.0)],
+                            Stroke::new(1.0, QUIET),
+                        );
+                        painter.text(
+                            Pos2::new(rect.left() + 28.0, cy),
+                            Align2::LEFT_CENTER,
+                            kind.label(),
+                            mono(12.0),
+                            SUB,
+                        );
+                        if resp.clicked() {
+                            app.designer_add(kind);
+                        }
+                        if resp.drag_stopped() {
+                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                app.designer_drop(kind, pos);
+                            } else {
+                                app.designer_add(kind);
+                            }
+                        }
+                    }
                 });
-                p.rect_filled(rect, CornerRadius::same(6), SELECT);
-            }
-            if resp.drag_started() {
-                app.designer_drag = Some(kind);
-            }
-            let cx = rect.left() + 14.0;
-            let cy = rect.center().y;
-            p.line_segment(
-                [Pos2::new(cx - 5.0, cy), Pos2::new(cx + 5.0, cy)],
-                Stroke::new(1.0, QUIET),
-            );
-            p.line_segment(
-                [Pos2::new(cx, cy - 5.0), Pos2::new(cx, cy + 5.0)],
-                Stroke::new(1.0, QUIET),
-            );
-            p.text(
-                Pos2::new(rect.left() + 28.0, cy),
-                Align2::LEFT_CENTER,
-                kind.label(),
-                mono(12.0),
-                SUB,
-            );
-            if resp.clicked() {
-                app.designer_add(kind);
-            }
-            if resp.drag_stopped() {
-                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                    app.designer_drop(kind, pos);
-                } else {
-                    app.designer_add(kind);
-                }
-            }
-            y += 30.0;
-        }
+        });
         if let Some(kind) = app.designer_drag {
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(

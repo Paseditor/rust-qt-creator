@@ -1473,7 +1473,7 @@ mod tests {
         fs::write(&path, UI).unwrap();
 
         let mut app = FrameApp::new();
-        app.open_file(path);
+        app.open_file(path.clone());
         app.ensure_designer();
         let root = app.designer.as_ref().unwrap().form.path.clone();
         app.designer_select(root);
@@ -1483,6 +1483,8 @@ mod tests {
         assert!(!app.documents[app.active_doc].text.contains("First"));
         app.designer_redo();
         assert!(app.documents[app.active_doc].text.contains("First"));
+        app.save_active();
+        assert!(fs::read_to_string(&path).unwrap().contains("First"));
         let _ = fs::remove_dir_all(dir);
     }
 }

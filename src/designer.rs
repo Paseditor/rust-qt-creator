@@ -35,6 +35,11 @@ pub enum WidgetKind {
     TextEdit,
     GroupBox,
     Frame,
+    ToolButton,
+    ProgressBar,
+    Slider,
+    TableWidget,
+    TabWidget,
 }
 
 impl WidgetKind {
@@ -50,6 +55,11 @@ impl WidgetKind {
             Self::TextEdit => "QTextEdit",
             Self::GroupBox => "QGroupBox",
             Self::Frame => "QFrame",
+            Self::ToolButton => "QToolButton",
+            Self::ProgressBar => "QProgressBar",
+            Self::Slider => "QSlider",
+            Self::TableWidget => "QTableWidget",
+            Self::TabWidget => "QTabWidget",
         }
     }
 
@@ -69,20 +79,30 @@ impl WidgetKind {
             Self::TextEdit => "",
             Self::GroupBox => "Group Box",
             Self::Frame => "",
+            Self::ToolButton => "Tool",
+            Self::ProgressBar => "",
+            Self::Slider => "",
+            Self::TableWidget => "",
+            Self::TabWidget => "",
         }
     }
 
-    pub fn all() -> [WidgetKind; 10] {
+    pub fn all() -> [WidgetKind; 15] {
         [
             Self::Label,
             Self::PushButton,
+            Self::ToolButton,
             Self::LineEdit,
             Self::ComboBox,
             Self::CheckBox,
             Self::RadioButton,
             Self::SpinBox,
+            Self::Slider,
+            Self::ProgressBar,
             Self::TextEdit,
+            Self::TableWidget,
             Self::GroupBox,
+            Self::TabWidget,
             Self::Frame,
         ]
     }
@@ -330,6 +350,7 @@ fn parse_layout(element: &Element, path: Vec<usize>) -> UiNode {
             match child.name.as_str() {
                 "widget" => children.push(parse_widget(child, path_to_child, grid, true)),
                 "layout" => children.push(parse_layout(child, path_to_child)),
+                "spacer" => children.push(parse_spacer(child, path_to_child)),
                 _ => {}
             }
         }
@@ -357,6 +378,53 @@ fn layout_kind(class: &str) -> LayoutKind {
         "QGridLayout" => LayoutKind::Grid,
         "QFormLayout" => LayoutKind::Form,
         _ => LayoutKind::Other,
+    }
+}
+
+fn parse_spacer(element: &Element, path: Vec<usize>) -> UiNode {
+    let mut width = 20;
+    let mut height = 20;
+    if let Some(property) = element
+        .children
+        .iter()
+        .filter_map(|child| child.as_element())
+        .find(|element| {
+            element.name == "property"
+                && element.attributes.get("name").map(String::as_str) == Some("sizeHint")
+        })
+    {
+        if let Some(size) = property
+            .children
+            .iter()
+            .filter_map(|child| child.as_element())
+            .find(|element| element.name == "size")
+        {
+            for child in &size.children {
+                let Some(child) = child.as_element() else {
+                    continue;
+                };
+                let value = child_text(child).parse::<i32>().unwrap_or(0).max(1);
+                match child.name.as_str() {
+                    "width" => width = value,
+                    "height" => height = value,
+                    _ => {}
+                }
+            }
+        }
+    }
+    UiNode {
+        path,
+        class: "Spacer".to_owned(),
+        name: "spacer".to_owned(),
+        text: String::new(),
+        props: BTreeMap::new(),
+        geometry: Some((0, 0, width, height)),
+        layout: None,
+        layout_path: None,
+        children: Vec::new(),
+        grid_pos: None,
+        is_layout: false,
+        layout_managed: true,
     }
 }
 
@@ -878,6 +946,26 @@ fn build_widget(kind: WidgetKind, name: &str) -> Element {
         value.children.push(XMLNode::Text(text.to_owned()));
         property.children.push(XMLNode::Element(value));
         widget.children.push(XMLNode::Element(property));
+    }
+    if kind == WidgetKind::TabWidget {
+        for index in 1..=2 {
+            let mut page = Element::new("widget");
+            page.attributes
+                .insert("class".to_owned(), "QWidget".to_owned());
+            page.attributes
+                .insert("name".to_owned(), format!("{name}Page{index}"));
+            let mut attribute = Element::new("attribute");
+            attribute
+                .attributes
+                .insert("name".to_owned(), "title".to_owned());
+            let mut value = Element::new("string");
+            value
+                .children
+                .push(XMLNode::Text(format!("Tab {index}")));
+            attribute.children.push(XMLNode::Element(value));
+            page.children.push(XMLNode::Element(attribute));
+            widget.children.push(XMLNode::Element(page));
+        }
     }
     widget
 }
@@ -1425,6 +1513,9 @@ fn draw_node(
         );
         return;
     }
+    if node.class == "Spacer" {
+        return;
+    }
     let mut own_sheets = sheets.to_vec();
     if let Some(css) = node
         .props
@@ -1463,7 +1554,7 @@ fn draw_node(
                 fg,
             );
         }
-        "QPushButton" => {
+        "QPushButton" | "QToolButton" => {
             painter.rect_filled(rect, radius, field_bg);
             painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             painter.text(
@@ -1560,6 +1651,67 @@ fn draw_node(
                 font,
                 FORM_MUTED,
             );
+        }
+        "QProgressBar" => {
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+            let padding = 2.0 * scale;
+            let fill = Rect::from_min_size(
+                rect.min + Vec2::splat(padding),
+                Vec2::new(
+                    ((rect.width() - padding * 2.0) * 0.6).max(1.0),
+                    (rect.height() - padding * 2.0).max(1.0),
+                ),
+            );
+            painter.rect_filled(fill, radius, theme::GREEN);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "60%",
+                font,
+                fg,
+            );
+        }
+        "QSlider" => {
+            let y = rect.center().y;
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + 6.0 * scale, y),
+                    Pos2::new(rect.right() - 6.0 * scale, y),
+                ],
+                Stroke::new(2.0 * scale, stroke.color),
+            );
+            let x = rect.left() + rect.width() * 0.55;
+            painter.circle_filled(Pos2::new(x, y), 6.0 * scale, field_bg);
+            painter.circle_stroke(Pos2::new(x, y), 6.0 * scale, stroke);
+        }
+        "QTableWidget" => {
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+            let header_height = 20.0 * scale;
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_height)),
+                radius,
+                FORM_BG,
+            );
+            let columns = 3.0;
+            let rows = 3.0;
+            for column in 1..columns as usize {
+                let x = rect.left() + rect.width() * column as f32 / columns;
+                painter.line_segment(
+                    [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                    Stroke::new(1.0, FORM_LINE),
+                );
+            }
+            for row in 1..=rows as usize {
+                let y = rect.top()
+                    + header_height
+                    + (rect.height() - header_height) * row as f32 / (rows + 1.0);
+                painter.line_segment(
+                    [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                    Stroke::new(1.0, FORM_LINE),
+                );
+            }
         }
         "QGroupBox" => {
             painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
@@ -1794,6 +1946,12 @@ fn preferred_size(node: &UiNode, painter: &egui::Painter, scale: f32) -> (f32, f
     };
     match node.class.as_str() {
         "QLabel" => (text_w(&display_text(node), 11.0) + 8.0 * scale, 20.0 * scale),
+        "Spacer" => node
+            .geometry
+            .map(|(_, _, width, height)| {
+                (width as f32 * scale, height as f32 * scale)
+            })
+            .unwrap_or((20.0 * scale, 20.0 * scale)),
         "QPushButton" => (
             text_w(&display_text(node), 11.0) + 28.0 * scale,
             30.0 * scale,
@@ -1804,6 +1962,13 @@ fn preferred_size(node: &UiNode, painter: &egui::Painter, scale: f32) -> (f32, f
             20.0 * scale,
         ),
         "QTextEdit" | "QPlainTextEdit" => (170.0 * scale, 80.0 * scale),
+        "QToolButton" => (
+            text_w(&display_text(node), 11.0) + 24.0 * scale,
+            28.0 * scale,
+        ),
+        "QProgressBar" => (160.0 * scale, 20.0 * scale),
+        "QSlider" => (160.0 * scale, 24.0 * scale),
+        "QTableWidget" => (280.0 * scale, 160.0 * scale),
         "QGroupBox" => {
             let inner = preferred_container(node, painter, scale);
             (inner.0.max(180.0 * scale), inner.1.max(90.0 * scale))
@@ -1894,7 +2059,7 @@ fn display_text(node: &UiNode) -> String {
 
 pub fn widget_paths(designer: &UiDesigner) -> Vec<(Vec<usize>, String, String, usize)> {
     fn walk(node: &UiNode, depth: usize, out: &mut Vec<(Vec<usize>, String, String, usize)>) {
-        if !node.is_layout {
+        if !node.is_layout && node.class != "Spacer" {
             out.push((node.path.clone(), node.name.clone(), node.class.clone(), depth));
         }
         for child in &node.children {
@@ -2050,5 +2215,57 @@ mod tests {
         let out = designer.serialize();
         assert!(!out.contains("<layout"));
         assert!(out.contains("geometry"));
+    }
+
+    #[test]
+    fn parses_spacer_size() {
+        const SPACER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>Form</class>
+ <widget class="QWidget" name="form">
+  <layout class="QVBoxLayout" name="verticalLayout">
+   <item>
+    <spacer>
+     <property name="sizeHint">
+      <size><width>40</width><height>20</height></size>
+     </property>
+    </spacer>
+   </item>
+   <item><widget class="QPushButton" name="button"/></item>
+  </layout>
+ </widget>
+</ui>"#;
+        let designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SPACER.to_owned()).unwrap();
+        let spacer = designer
+            .form
+            .children
+            .iter()
+            .find(|node| node.class == "Spacer")
+            .unwrap();
+        assert_eq!(spacer.geometry, Some((0, 0, 40, 20)));
+        assert!(!widget_paths(&designer)
+            .iter()
+            .any(|(_, _, class, _)| class == "Spacer"));
+    }
+
+    #[test]
+    fn tab_widget_gets_pages() {
+        let mut designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SAMPLE.to_owned()).unwrap();
+        let root = designer.form.path.clone();
+        let layout = designer.form.layout_path.clone().unwrap();
+        add_widget(
+            &mut designer.root,
+            &root,
+            Some(&layout),
+            WidgetKind::TabWidget,
+            None,
+        )
+        .unwrap();
+        let out = designer.serialize();
+        assert!(out.contains("QTabWidget"));
+        assert!(out.contains("Page1"));
+        assert!(out.contains("Tab 1"));
     }
 }
