@@ -551,9 +551,16 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
         .map(|d| d.path.clone())
         .collect();
 
+    let show_palette = app.mode == Mode::Widgets
+        && app
+            .documents
+            .get(app.active_doc)
+            .map(|doc| doc.kind == FileKind::Ui)
+            .unwrap_or(false);
+    let palette_h = if show_palette { 360.0 } else { 0.0 };
     let tree_rect = Rect::from_min_max(
         Pos2::new(full.left(), full.top() + 44.0),
-        Pos2::new(full.right(), full.bottom() - 40.0),
+        Pos2::new(full.right(), full.bottom() - 40.0 - palette_h),
     );
     ui.scope_builder(UiBuilder::new().max_rect(tree_rect), |ui| {
         egui::ScrollArea::vertical()
@@ -650,6 +657,93 @@ pub fn sidebar(app: &mut FrameApp, ui: &mut egui::Ui) {
                 }
             });
     });
+
+    if show_palette {
+        let palette_top = full.bottom() - 40.0 - palette_h;
+        p.line_segment(
+            [
+                Pos2::new(full.left() + 8.0, palette_top),
+                Pos2::new(full.left() + 216.0, palette_top),
+            ],
+            Stroke::new(1.0, LINE),
+        );
+        p.text(
+            Pos2::new(full.left() + 16.0, palette_top + 18.0),
+            Align2::LEFT_CENTER,
+            "Добавить виджет",
+            golos_medium(12.0),
+            SUB,
+        );
+        let mut y = palette_top + 40.0;
+        for kind in crate::designer::WidgetKind::all() {
+            let rect = Rect::from_min_size(
+                Pos2::new(full.left() + 8.0, y),
+                Vec2::new(208.0, 28.0),
+            );
+            let resp = ui.interact(
+                rect,
+                ui.scope_id().with(("palette", kind.label())),
+                Sense::click_and_drag(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(if resp.dragged() {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Grab
+                });
+                p.rect_filled(rect, CornerRadius::same(6), SELECT);
+            }
+            if resp.drag_started() {
+                app.designer_drag = Some(kind);
+            }
+            let cx = rect.left() + 14.0;
+            let cy = rect.center().y;
+            p.line_segment(
+                [Pos2::new(cx - 5.0, cy), Pos2::new(cx + 5.0, cy)],
+                Stroke::new(1.0, QUIET),
+            );
+            p.line_segment(
+                [Pos2::new(cx, cy - 5.0), Pos2::new(cx, cy + 5.0)],
+                Stroke::new(1.0, QUIET),
+            );
+            p.text(
+                Pos2::new(rect.left() + 28.0, cy),
+                Align2::LEFT_CENTER,
+                kind.label(),
+                mono(12.0),
+                SUB,
+            );
+            if resp.clicked() {
+                app.designer_add(kind);
+            }
+            if resp.drag_stopped() {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    app.designer_drop(kind, pos);
+                } else {
+                    app.designer_add(kind);
+                }
+            }
+            y += 30.0;
+        }
+        if let Some(kind) = app.designer_drag {
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    ui.scope_id().with("designer-drag"),
+                ));
+                painter.text(
+                    pos + Vec2::new(12.0, 12.0),
+                    Align2::LEFT_TOP,
+                    kind.label(),
+                    mono(11.0),
+                    AMBER,
+                );
+            }
+            if ui.input(|i| !i.pointer.any_down()) {
+                app.designer_drag = None;
+            }
+        }
+    }
 
     let footer_y = full.bottom() - 40.0;
     p.line_segment(

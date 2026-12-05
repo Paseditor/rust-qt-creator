@@ -1,5 +1,6 @@
 mod app;
 mod build;
+mod designer;
 mod editor;
 mod model;
 mod project;

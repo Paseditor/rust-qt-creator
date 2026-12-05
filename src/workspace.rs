@@ -1,9 +1,10 @@
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind,
-    UiBuilder, Vec2,
+    self, Align2, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder,
+    Vec2,
 };
 
-use crate::app::FrameApp;
+use crate::app::{DesignerView, FrameApp};
+use crate::designer;
 use crate::editor;
 use crate::model::{FileKind, Mode};
 use crate::project::{FileNode, Project};
@@ -360,10 +361,9 @@ fn shorten(text: &str, max: usize) -> String {
 }
 
 fn widgets_body(ui: &mut egui::Ui, app: &mut FrameApp) {
-    let index = app.active_doc;
     let is_ui = app
         .documents
-        .get(index)
+        .get(app.active_doc)
         .map(|doc| doc.kind == FileKind::Ui)
         .unwrap_or(false);
     if !is_ui {
@@ -371,37 +371,21 @@ fn widgets_body(ui: &mut egui::Ui, app: &mut FrameApp) {
             app.open_file(path);
         }
     }
-    let index = app.active_doc;
-    let Some(doc) = app.documents.get_mut(index) else {
-        empty_state(ui, "В проекте нет .ui-файлов");
-        return;
-    };
-    if doc.kind != FileKind::Ui {
+    let is_ui = app
+        .documents
+        .get(app.active_doc)
+        .map(|doc| doc.kind == FileKind::Ui)
+        .unwrap_or(false);
+    if !is_ui {
         empty_state(ui, "В проекте нет .ui-файлов");
         return;
     }
-
-    let area = ui.available_rect_before_wrap();
-    let left = Rect::from_min_size(
-        area.min,
-        Vec2::new((area.width() * 0.45).max(300.0), area.height()),
-    );
-    let right = Rect::from_min_size(
-        Pos2::new(left.right() + 1.0, area.top()),
-        Vec2::new((area.right() - left.right() - 1.0).max(240.0), area.height()),
-    );
-    ui.painter().line_segment(
-        [left.right_top(), left.right_bottom()],
-        Stroke::new(1.0, LINE),
-    );
-    let lang = doc.kind.lang();
-    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
-        if changed {
-            doc.dirty = true;
-        }
-    });
-    ui.scope_builder(UiBuilder::new().max_rect(right), widgets_designer);
+    app.ensure_designer();
+    if app.designer_view == DesignerView::Xml || app.designer.is_none() {
+        widgets_xml_view(app, ui);
+    } else {
+        widgets_designer_view(app, ui);
+    }
 }
 
 fn first_ui(project: &Project) -> Option<std::path::PathBuf> {
@@ -424,31 +408,83 @@ fn first_ui(project: &Project) -> Option<std::path::PathBuf> {
     out
 }
 
-fn widgets_designer(ui: &mut egui::Ui) {
+fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(bar, 0, TOP);
+    p.line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, LINE));
+    p.text(
+        Pos2::new(bar.left() + 16.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        "XML формы",
+        golos_medium(12.0),
+        SUB,
+    );
+    let btn = Rect::from_min_size(
+        Pos2::new(bar.right() - 16.0 - 110.0, bar.center().y - 13.0),
+        Vec2::new(110.0, 26.0),
+    );
+    let resp = ui.interact(btn, ui.scope_id().with("designer-toggle"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.text(
+        btn.center(),
+        Align2::CENTER_CENTER,
+        "Конструктор",
+        golos_medium(11.0),
+        if resp.hovered() { AMBER } else { SUB },
+    );
+    if resp.clicked() {
+        app.designer_toggle_view();
+    }
+    if let Some(error) = &app.designer_error {
+        let (error_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 24.0),
+            Sense::hover(),
+        );
+        p.text(
+            Pos2::new(error_rect.left() + 16.0, error_rect.center().y),
+            Align2::LEFT_CENTER,
+            shorten(error, 110),
+            mono(11.0),
+            ERROR,
+        );
+    }
+    let index = app.active_doc;
+    if let Some(doc) = app.documents.get_mut(index) {
+        let lang = doc.kind.lang();
+        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+        if changed {
+            doc.dirty = true;
+        }
+    }
+}
+
+fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap();
     let inspector_w = 256.0;
-    let canvas_w = (area.width() - inspector_w - 1.0).max(320.0);
-    let canvas = Rect::from_min_size(area.min, Vec2::new(canvas_w, area.height()));
-    let divider_x = canvas.right();
-    let inspector = Rect::from_min_size(
-        Pos2::new(divider_x + 1.0, area.top()),
-        Vec2::new((area.right() - divider_x - 1.0).max(160.0), area.height()),
+    let canvas = Rect::from_min_size(
+        area.min,
+        Vec2::new((area.width() - inspector_w - 1.0).max(320.0), area.height()),
     );
-    let p = ui.painter().clone();
-    p.line_segment(
+    let inspector = Rect::from_min_size(
+        Pos2::new(canvas.right() + 1.0, area.top()),
+        Vec2::new((area.right() - canvas.right() - 1.0).max(160.0), area.height()),
+    );
+    ui.painter().line_segment(
         [
-            Pos2::new(divider_x, area.top()),
-            Pos2::new(divider_x, area.bottom()),
+            Pos2::new(canvas.right(), area.top()),
+            Pos2::new(canvas.right(), area.bottom()),
         ],
         Stroke::new(1.0, LINE),
     );
 
     let header = Rect::from_min_size(canvas.min, Vec2::new(canvas.width(), 40.0));
+    let p = ui.painter().clone();
     p.rect_filled(header, 0, TOP);
-    p.line_segment(
-        [header.left_bottom(), header.right_bottom()],
-        Stroke::new(1.0, LINE),
-    );
+    p.line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0, LINE));
     for dx in [-3.0_f32, 1.0] {
         for dy in [-3.0_f32, 1.0] {
             p.rect_stroke(
@@ -465,14 +501,38 @@ fn widgets_designer(ui: &mut egui::Ui) {
     p.text(
         Pos2::new(header.left() + 32.0, header.center().y),
         Align2::LEFT_CENTER,
-        "Сетка 8 px",
-        mono(11.0),
-        QUIET,
+        "Конструктор формы",
+        golos_medium(12.0),
+        SUB,
     );
+    let xml_btn = Rect::from_min_size(
+        Pos2::new(header.right() - 16.0 - 58.0, header.center().y - 13.0),
+        Vec2::new(58.0, 26.0),
+    );
+    let xml_resp = ui.interact(xml_btn, ui.scope_id().with("designer-xml"), Sense::click());
+    if xml_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
     p.text(
-        Pos2::new(header.right() - 12.0, header.center().y),
+        xml_btn.center(),
+        Align2::CENTER_CENTER,
+        "XML",
+        golos_medium(11.0),
+        if xml_resp.hovered() { AMBER } else { SUB },
+    );
+    if xml_resp.clicked() {
+        app.designer_toggle_view();
+    }
+    let size_text = app
+        .designer
+        .as_ref()
+        .and_then(|designer| designer.form.geometry)
+        .map(|(_, _, width, height)| format!("{width} × {height}"))
+        .unwrap_or_default();
+    p.text(
+        Pos2::new(xml_btn.left() - 12.0, header.center().y),
         Align2::RIGHT_CENTER,
-        "420 × 260    95%",
+        size_text,
         mono(11.0),
         QUIET,
     );
@@ -481,274 +541,239 @@ fn widgets_designer(ui: &mut egui::Ui) {
         Pos2::new(canvas.left(), header.bottom() + 1.0),
         canvas.max,
     );
-    let dw = 420.0_f32.min((body.width() - 80.0).max(300.0));
-    let dh = 260.0_f32.min((body.height() - 80.0).max(200.0));
-    let dialog = Rect::from_center_size(body.center(), Vec2::new(dw, dh));
-
-    p.text(
-        Pos2::new(dialog.left(), dialog.top() - 14.0),
-        Align2::LEFT_CENTER,
-        "ConnectionDialog",
-        mono(10.0),
-        SUB,
-    );
-    p.text(
-        Pos2::new(dialog.right(), dialog.top() - 14.0),
-        Align2::RIGHT_CENTER,
-        "QDialog",
-        mono(10.0),
-        QUIET,
-    );
-
-    let dialog_bg = Color32::from_rgb(0xf2, 0xf0, 0xe7);
-    let dialog_text = Color32::from_rgb(0x22, 0x24, 0x21);
-    let field_bg = Color32::from_rgb(0xfa, 0xf9, 0xf4);
-    let field_line = Color32::from_rgb(0xd9, 0xd6, 0xcc);
-    p.rect_filled(dialog, CornerRadius::same(8), dialog_bg);
-    p.rect_stroke(
-        dialog,
-        CornerRadius::same(8),
-        Stroke::new(1.0, field_line),
-        StrokeKind::Inside,
-    );
-
-    p.text(
-        Pos2::new(dialog.left() + 16.0, dialog.top() + 20.0),
-        Align2::LEFT_CENTER,
-        "Подключение приёмника",
-        golos_medium(14.0),
-        dialog_text,
-    );
-    let xc = Pos2::new(dialog.right() - 18.0, dialog.top() + 20.0);
-    p.line_segment(
-        [
-            Pos2::new(xc.x - 4.0, xc.y - 4.0),
-            Pos2::new(xc.x + 4.0, xc.y + 4.0),
-        ],
-        Stroke::new(1.0, QUIET),
-    );
-    p.line_segment(
-        [
-            Pos2::new(xc.x - 4.0, xc.y + 4.0),
-            Pos2::new(xc.x + 4.0, xc.y - 4.0),
-        ],
-        Stroke::new(1.0, QUIET),
-    );
-    p.line_segment(
-        [
-            Pos2::new(dialog.left(), dialog.top() + 40.0),
-            Pos2::new(dialog.right(), dialog.top() + 40.0),
-        ],
-        Stroke::new(1.0, field_line),
-    );
-
-    let row = |p: &egui::Painter, y: f32, label: &str, value: &str| {
-        p.text(
-            Pos2::new(dialog.left() + 16.0, y),
-            Align2::LEFT_CENTER,
-            label,
-            golos_medium(12.0),
-            dialog_text,
-        );
-        let field = Rect::from_min_size(
-            Pos2::new(dialog.left() + 150.0, y - 14.0),
-            Vec2::new(dialog.width() - 166.0, 28.0),
-        );
-        p.rect_filled(field, CornerRadius::same(4), field_bg);
-        p.rect_stroke(
-            field,
-            CornerRadius::same(4),
-            Stroke::new(1.0, field_line),
-            StrokeKind::Inside,
-        );
-        p.text(
-            Pos2::new(field.left() + 8.0, field.center().y),
-            Align2::LEFT_CENTER,
-            value,
-            mono(11.0),
-            dialog_text,
-        );
-        let cx = field.right() - 12.0;
-        let cy = field.center().y;
-        p.line_segment(
-            [Pos2::new(cx - 3.0, cy - 1.5), Pos2::new(cx, cy + 1.5)],
-            Stroke::new(1.0, QUIET),
-        );
-        p.line_segment(
-            [Pos2::new(cx, cy + 1.5), Pos2::new(cx + 3.0, cy - 1.5)],
-            Stroke::new(1.0, QUIET),
-        );
+    let hits = {
+        let Some(designer) = &app.designer else {
+            return;
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            designer::render(ui, designer, designer.selected.as_deref())
+        })
+        .inner
     };
-    row(&p, dialog.top() + 72.0, "Порт", "/dev/ttyUSB0");
-    row(&p, dialog.top() + 112.0, "Скорость, бод", "9600");
-
-    let check = Rect::from_min_size(
-        Pos2::new(dialog.left() + 16.0, dialog.top() + 150.0),
-        Vec2::new(14.0, 14.0),
-    );
-    p.rect_filled(check, CornerRadius::same(2), field_bg);
-    p.rect_stroke(
-        check,
-        CornerRadius::same(2),
-        Stroke::new(1.0, field_line),
-        StrokeKind::Inside,
-    );
-    p.text(
-        Pos2::new(check.right() + 8.0, check.center().y),
-        Align2::LEFT_CENTER,
-        "Подключаться автоматически",
-        golos_medium(11.0),
-        dialog_text,
-    );
-
-    p.line_segment(
-        [
-            Pos2::new(dialog.left(), dialog.bottom() - 52.0),
-            Pos2::new(dialog.right(), dialog.bottom() - 52.0),
-        ],
-        Stroke::new(1.0, field_line),
-    );
-    p.text(
-        Pos2::new(dialog.right() - 150.0, dialog.bottom() - 26.0),
-        Align2::RIGHT_CENTER,
-        "Отмена",
-        golos_medium(12.0),
-        dialog_text,
-    );
-    let connect = Rect::from_min_size(
-        Pos2::new(dialog.right() - 16.0 - 112.0, dialog.bottom() - 42.0),
-        Vec2::new(112.0, 32.0),
-    );
-    p.rect_filled(connect, CornerRadius::same(4), dialog_bg);
-    p.rect_stroke(
-        connect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, AMBER),
-        StrokeKind::Inside,
-    );
-    p.text(
-        connect.center(),
-        Align2::CENTER_CENTER,
-        "Подключить",
-        golos_medium(12.0),
-        dialog_text,
-    );
-
-    p.text(
-        Pos2::new(dialog.left(), dialog.bottom() + 12.0),
-        Align2::LEFT_CENTER,
-        "connectButton",
-        mono(10.0),
-        SUB,
-    );
-    p.text(
-        Pos2::new(dialog.right(), dialog.bottom() + 12.0),
-        Align2::RIGHT_CENTER,
-        "QPushButton",
-        mono(10.0),
-        QUIET,
-    );
-
-    draw_inspector(&p, inspector);
+    let resp = ui.interact(body, ui.scope_id().with("designer-canvas"), Sense::click());
+    if resp.clicked() {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            if let Some(hit) = hits.iter().rev().find(|hit| hit.rect.contains(pos)) {
+                app.designer_select(hit.path.clone());
+            }
+        }
+    }
+    app.designer_hits = hits;
+    ui.scope_builder(UiBuilder::new().max_rect(inspector), |ui| {
+        draw_inspector(ui, app);
+    });
 }
 
-fn draw_inspector(p: &egui::Painter, r: Rect) {
-    p.rect_filled(r, 0, BG);
+fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
+    let full = ui.max_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(full, 0, BG);
     p.text(
-        Pos2::new(r.left() + 12.0, r.top() + 18.0),
+        Pos2::new(full.left() + 12.0, full.top() + 18.0),
         Align2::LEFT_CENTER,
         "Объекты",
         golos_medium(13.0),
         TEXT,
     );
+    let objects_rect = Rect::from_min_max(
+        Pos2::new(full.left(), full.top() + 36.0),
+        Pos2::new(full.right(), full.top() + full.height() * 0.45),
+    );
+    let widgets = app
+        .designer
+        .as_ref()
+        .map(crate::designer::widget_paths)
+        .unwrap_or_default();
+    let selected = app.designer.as_ref().and_then(|designer| designer.selected.clone());
+    ui.scope_builder(UiBuilder::new().max_rect(objects_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("designer-objects")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for (path, name, class, depth) in widgets {
+                    let (row, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 24.0),
+                        Sense::click(),
+                    );
+                    let is_selected = selected.as_deref() == Some(path.as_slice());
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(row.left() + 6.0, row.top()),
+                                Vec2::new((row.width() - 12.0).max(0.0), 24.0),
+                            ),
+                            CornerRadius::same(4),
+                            SELECT,
+                        );
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let x = row.left() + 12.0 + depth as f32 * 12.0;
+                    ui.painter().text(
+                        Pos2::new(x, row.center().y),
+                        Align2::LEFT_CENTER,
+                        shorten(&name, 16),
+                        mono(11.0),
+                        if is_selected { TEXT } else { SUB },
+                    );
+                    ui.painter().text(
+                        Pos2::new(row.right() - 8.0, row.center().y),
+                        Align2::RIGHT_CENTER,
+                        shorten(&class, 14),
+                        mono(9.0),
+                        QUIET,
+                    );
+                    if resp.clicked() {
+                        app.designer_select(path);
+                    }
+                }
+            });
+    });
 
-    let objects = [
-        ("connectionDialog", "QDialog", false),
-        ("portCombo", "QComboBox", false),
-        ("baudCombo", "QComboBox", false),
-        ("connectButton", "QPushButton", true),
-    ];
-    let mut y = r.top() + 48.0;
-    for (name, ty, selected) in objects {
-        let row = Rect::from_min_size(Pos2::new(r.left(), y - 14.0), Vec2::new(r.width(), 26.0));
-        if selected {
-            p.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(r.left() + 8.0, y - 14.0),
-                    Vec2::new(r.width() - 16.0, 26.0),
-                ),
-                CornerRadius::same(4),
-                SELECT,
-            );
-        }
-        p.text(
-            Pos2::new(r.left() + 12.0, y),
-            Align2::LEFT_CENTER,
-            name,
-            mono(12.0),
-            if selected { TEXT } else { SUB },
-        );
-        let name_w = name.chars().count() as f32 * 7.2;
-        p.text(
-            Pos2::new(r.left() + 12.0 + name_w + 8.0, y),
-            Align2::LEFT_CENTER,
-            ty,
-            mono(9.0),
-            QUIET,
-        );
-        let _ = row;
-        y += 30.0;
-    }
-
+    let props_top = objects_rect.bottom() + 8.0;
     p.text(
-        Pos2::new(r.left() + 12.0, y + 14.0),
+        Pos2::new(full.left() + 12.0, props_top + 18.0),
         Align2::LEFT_CENTER,
         "Свойства",
         golos_medium(13.0),
         TEXT,
     );
-    p.text(
-        Pos2::new(r.left() + 12.0, y + 34.0),
-        Align2::LEFT_CENTER,
-        "QPushButton",
-        mono(10.0),
-        QUIET,
+    let info = app
+        .designer
+        .as_ref()
+        .and_then(|designer| designer.selected())
+        .map(|node| {
+            (
+                node.name.clone(),
+                node.class.clone(),
+                node.props.clone(),
+                node.geometry,
+            )
+        });
+    let props_rect = Rect::from_min_max(
+        Pos2::new(full.left(), props_top + 36.0),
+        full.max,
     );
-
-    let props = [
-        ("objectName", "connectButton"),
-        ("text", "Подключить"),
-        ("enabled", "true"),
-        ("default", "true"),
-        ("minimumWidth", "112"),
-    ];
-    let mut py = y + 60.0;
-    for (name, value) in props {
-        p.text(
-            Pos2::new(r.left() + 12.0, py),
-            Align2::LEFT_CENTER,
-            name,
-            golos_medium(11.0),
-            SUB,
-        );
-        let field = Rect::from_min_size(
-            Pos2::new(r.right() - 128.0, py - 12.0),
-            Vec2::new(116.0, 24.0),
-        );
-        p.rect_filled(field, CornerRadius::same(4), FIELD);
-        p.rect_stroke(
-            field,
-            CornerRadius::same(4),
-            Stroke::new(1.0, LINE),
-            StrokeKind::Inside,
-        );
-        p.text(
-            Pos2::new(field.left() + 7.0, field.center().y),
-            Align2::LEFT_CENTER,
-            value,
-            mono(10.0),
-            SUB,
-        );
-        py += 30.0;
-    }
+    ui.scope_builder(UiBuilder::new().max_rect(props_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("designer-properties")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let Some((name, class, props, geometry)) = &info else {
+                    ui.label(
+                        egui::RichText::new("Выберите виджет")
+                            .font(golos_medium(11.0))
+                            .color(QUIET),
+                    );
+                    return;
+                };
+                ui.label(egui::RichText::new(class).font(mono(10.0)).color(QUIET));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("objectName")
+                        .font(golos_medium(11.0))
+                        .color(SUB),
+                );
+                let mut name_value = name.clone();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut name_value)
+                        .font(mono(11.0))
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.lost_focus() {
+                    app.designer_rename(&name_value);
+                }
+                ui.add_space(6.0);
+                for (property, value) in props {
+                    if property == "geometry" || property == "styleSheet" {
+                        continue;
+                    }
+                    if value == "true" || value == "false" {
+                        let mut checked = value == "true";
+                        if ui.checkbox(&mut checked, property).changed() {
+                            app.designer_set_property(
+                                property,
+                                if checked { "true" } else { "false" },
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(property)
+                                .font(golos_medium(11.0))
+                                .color(SUB),
+                        );
+                        let mut text = value.clone();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut text)
+                                .font(mono(10.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.lost_focus() {
+                            app.designer_set_property(property, &text);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                if let Some((x, y, width, height)) = geometry {
+                    ui.label(
+                        egui::RichText::new("geometry")
+                            .font(golos_medium(11.0))
+                            .color(SUB),
+                    );
+                    let mut text = format!("{x},{y},{width},{height}");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .font(mono(10.0))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.lost_focus() {
+                        app.designer_set_property("geometry", &text);
+                    }
+                    ui.add_space(6.0);
+                }
+                egui::ComboBox::from_id_salt("designer-add-property")
+                    .selected_text("Добавить свойство")
+                    .show_ui(ui, |ui| {
+                        for name in [
+                            "text",
+                            "windowTitle",
+                            "placeholderText",
+                            "toolTip",
+                            "enabled",
+                            "checked",
+                            "minimumWidth",
+                            "maximumHeight",
+                        ] {
+                            if ui.selectable_label(false, name).clicked() {
+                                let default = if name == "enabled" || name == "checked" {
+                                    "true"
+                                } else if name == "minimumWidth" || name == "maximumHeight" {
+                                    "0"
+                                } else {
+                                    ""
+                                };
+                                app.designer_set_property(name, default);
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                if ui
+                    .button(
+                        egui::RichText::new("Удалить виджет")
+                            .font(golos_medium(11.0))
+                            .color(ERROR),
+                    )
+                    .clicked()
+                {
+                    app.designer_delete();
+                }
+                ui.label(
+                    egui::RichText::new("Enter / клик вне поля — применить")
+                        .font(golos_medium(9.0))
+                        .color(QUIET),
+                );
+            });
+    });
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::build::{BuildJob, PreviewJob};
+use crate::designer::{self, Hit, UiDesigner, WidgetKind};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
@@ -19,12 +20,18 @@ pub enum Screen {
     Project,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuildState {
     Idle,
     Building,
     Success,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DesignerView {
+    Designer,
+    Xml,
 }
 
 impl BuildState {
@@ -91,6 +98,11 @@ pub struct FrameApp {
     preview_embed: Option<PreviewEmbed>,
     preview_target: Option<String>,
     pending_embed: Option<PendingEmbed>,
+    pub designer: Option<UiDesigner>,
+    pub designer_view: DesignerView,
+    pub designer_error: Option<String>,
+    pub designer_hits: Vec<Hit>,
+    pub designer_drag: Option<WidgetKind>,
     pub start_error: Option<String>,
 }
 
@@ -142,6 +154,11 @@ impl FrameApp {
             preview_embed: None,
             preview_target: None,
             pending_embed: None,
+            designer: None,
+            designer_view: DesignerView::Designer,
+            designer_error: None,
+            designer_hits: Vec::new(),
+            designer_drag: None,
             start_error: None,
         };
 
@@ -347,6 +364,198 @@ impl FrameApp {
             .and_then(|project| preferred_file(project, mode))
         {
             self.open_file(path);
+        }
+    }
+
+    pub fn ensure_designer(&mut self) {
+        let Some(doc) = self.documents.get(self.active_doc) else {
+            self.designer = None;
+            self.designer_error = None;
+            return;
+        };
+        if doc.kind != FileKind::Ui {
+            self.designer = None;
+            self.designer_error = None;
+            return;
+        }
+        let path = doc.path.clone();
+        let source = doc.text.clone();
+        if self
+            .designer
+            .as_ref()
+            .map(|designer| designer.path == path && designer.source == source)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let selected = self
+            .designer
+            .as_ref()
+            .and_then(|designer| designer.selected.clone());
+        match UiDesigner::parse(path, source) {
+            Ok(mut parsed) => {
+                parsed.selected = selected;
+                self.designer = Some(parsed);
+                self.designer_error = None;
+            }
+            Err(err) => {
+                self.designer = None;
+                self.designer_error = Some(err);
+                self.designer_view = DesignerView::Xml;
+            }
+        }
+    }
+
+    pub fn designer_select(&mut self, path: Vec<usize>) {
+        if let Some(designer) = &mut self.designer {
+            designer.selected = Some(path);
+        }
+    }
+
+    pub fn designer_toggle_view(&mut self) {
+        self.designer_view = match self.designer_view {
+            DesignerView::Designer => DesignerView::Xml,
+            DesignerView::Xml => DesignerView::Designer,
+        };
+        if self.designer_view == DesignerView::Designer {
+            self.ensure_designer();
+        }
+    }
+
+    pub fn designer_set_property(&mut self, name: &str, value: &str) {
+        let changed = {
+            let Some(designer) = &mut self.designer else {
+                return;
+            };
+            let Some(selected) = designer.selected.clone() else {
+                return;
+            };
+            designer::set_property(&mut designer.root, &selected, name, value)
+        };
+        if changed {
+            self.refresh_designer();
+        }
+    }
+
+    pub fn designer_rename(&mut self, name: &str) {
+        if name.trim().is_empty() {
+            return;
+        }
+        let changed = {
+            let Some(designer) = &mut self.designer else {
+                return;
+            };
+            let Some(selected) = designer.selected.clone() else {
+                return;
+            };
+            designer::rename_widget(&mut designer.root, &selected, name)
+        };
+        if changed {
+            self.refresh_designer();
+        }
+    }
+
+    pub fn designer_delete(&mut self) {
+        let changed = {
+            let Some(designer) = &mut self.designer else {
+                return;
+            };
+            let Some(selected) = designer.selected.clone() else {
+                return;
+            };
+            designer::delete_widget(&mut designer.root, &selected)
+        };
+        if changed {
+            if let Some(designer) = &mut self.designer {
+                designer.selected = None;
+            }
+            self.refresh_designer();
+        }
+    }
+
+    pub fn designer_add(&mut self, kind: WidgetKind) {
+        let (parent, layout) = {
+            let Some(designer) = &self.designer else {
+                return;
+            };
+            match designer.selected() {
+                Some(node) if node.is_layout => {
+                    (node.path.clone(), Some(node.path.clone()))
+                }
+                Some(node) => {
+                    if let Some(layout) = &node.layout_path {
+                        (node.path.clone(), Some(layout.clone()))
+                    } else if matches!(
+                        node.class.as_str(),
+                        "QWidget"
+                            | "QGroupBox"
+                            | "QFrame"
+                            | "QDialog"
+                            | "QWizardPage"
+                    ) {
+                        (node.path.clone(), None)
+                    } else {
+                        (designer.form.path.clone(), designer.form.layout_path.clone())
+                    }
+                }
+                None => (designer.form.path.clone(), designer.form.layout_path.clone()),
+            }
+        };
+        let new_path = self.designer.as_mut().and_then(|designer| {
+            designer::add_widget(
+                &mut designer.root,
+                &parent,
+                layout.as_deref(),
+                kind,
+                None,
+            )
+        });
+        if let Some(path) = new_path {
+            if let Some(designer) = &mut self.designer {
+                designer.selected = Some(path);
+            }
+            self.refresh_designer();
+        }
+    }
+
+    pub fn designer_drop(&mut self, kind: WidgetKind, pos: egui::Pos2) {
+        self.designer_drag = None;
+        let hit = self
+            .designer_hits
+            .iter()
+            .rev()
+            .find(|hit| hit.rect.contains(pos))
+            .map(|hit| hit.path.clone());
+        if let Some(path) = hit {
+            self.designer_select(path);
+        }
+        self.designer_add(kind);
+    }
+
+    fn refresh_designer(&mut self) {
+        let Some(designer) = &self.designer else {
+            return;
+        };
+        let path = designer.path.clone();
+        let xml = designer.serialize();
+        let selected = designer.selected.clone();
+        match UiDesigner::parse(path, xml.clone()) {
+            Ok(mut parsed) => {
+                parsed.selected = selected;
+                self.designer = Some(parsed);
+                self.designer_error = None;
+            }
+            Err(err) => {
+                self.designer_error = Some(err);
+                self.designer_view = DesignerView::Xml;
+            }
+        }
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            doc.text = xml.clone();
+            doc.dirty = true;
+        }
+        if let Some(designer) = &mut self.designer {
+            designer.source = xml;
         }
     }
 
