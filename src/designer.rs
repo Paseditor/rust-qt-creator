@@ -691,6 +691,175 @@ pub fn add_widget(
     }
 }
 
+pub fn set_layout(
+    root: &mut Element,
+    widget_path: &[usize],
+    kind: Option<LayoutKind>,
+) -> bool {
+    let new_layout_name = kind.map(|kind| unique_layout_name(root, kind));
+    let Some(widget) = node_at_mut(root, widget_path) else {
+        return false;
+    };
+    let existing = widget.children.iter().position(|child| {
+        child
+            .as_element()
+            .map(|element| element.name == "layout")
+            .unwrap_or(false)
+    });
+
+    match kind {
+        Some(kind) => {
+            let class = layout_class(kind);
+            if let Some(index) = existing {
+                let Some(layout) = widget
+                    .children
+                    .get_mut(index)
+                    .and_then(XMLNode::as_mut_element)
+                else {
+                    return false;
+                };
+                layout
+                    .attributes
+                    .insert("class".to_owned(), class.to_owned());
+                if kind == LayoutKind::Grid {
+                    for (index, item) in layout
+                        .children
+                        .iter_mut()
+                        .filter_map(XMLNode::as_mut_element)
+                        .filter(|element| element.name == "item")
+                        .enumerate()
+                    {
+                        item.attributes
+                            .insert("row".to_owned(), (index / 2).to_string());
+                        item.attributes
+                            .insert("column".to_owned(), (index % 2).to_string());
+                    }
+                }
+                true
+            } else {
+                let mut items = Vec::new();
+                let mut keep = Vec::new();
+                for child in std::mem::take(&mut widget.children) {
+                    match child {
+                        XMLNode::Element(element) if element.name == "widget" => {
+                            let mut item = Element::new("item");
+                            if kind == LayoutKind::Grid {
+                                let index = items.len();
+                                item.attributes
+                                    .insert("row".to_owned(), (index / 2).to_string());
+                                item.attributes
+                                    .insert("column".to_owned(), (index % 2).to_string());
+                            }
+                            item.children.push(XMLNode::Element(element));
+                            items.push(XMLNode::Element(item));
+                        }
+                        other => keep.push(other),
+                    }
+                }
+                if items.is_empty() {
+                    widget.children = keep;
+                    return false;
+                }
+                let mut layout = Element::new("layout");
+                layout
+                    .attributes
+                    .insert("class".to_owned(), class.to_owned());
+                layout
+                    .attributes
+                    .insert("name".to_owned(), new_layout_name.clone().unwrap_or_default());
+                layout.children = items;
+                keep.push(XMLNode::Element(layout));
+                widget.children = keep;
+                true
+            }
+        }
+        None => {
+            let Some(index) = existing else {
+                return false;
+            };
+            let Some(layout) = widget.children.get(index).and_then(XMLNode::as_element) else {
+                return false;
+            };
+            let mut moved = Vec::new();
+            let mut y = 10;
+            for item in layout
+                .children
+                .iter()
+                .filter_map(XMLNode::as_element)
+                .filter(|element| element.name == "item")
+            {
+                let Some(child) = item
+                    .children
+                    .iter()
+                    .filter_map(XMLNode::as_element)
+                    .find(|element| element.name == "widget")
+                else {
+                    continue;
+                };
+                let mut child = child.clone();
+                child.children.retain(|node| {
+                    node.as_element()
+                        .map(|element| {
+                            !(element.name == "property"
+                                && element.attributes.get("name").map(String::as_str)
+                                    == Some("geometry"))
+                        })
+                        .unwrap_or(true)
+                });
+                child
+                    .children
+                    .push(XMLNode::Element(geometry_property(10, y, 120, 28)));
+                moved.push(XMLNode::Element(child));
+                y += 34;
+            }
+            widget.children.remove(index);
+            widget.children.extend(moved);
+            true
+        }
+    }
+}
+
+fn layout_class(kind: LayoutKind) -> &'static str {
+    match kind {
+        LayoutKind::VBox => "QVBoxLayout",
+        LayoutKind::HBox => "QHBoxLayout",
+        LayoutKind::Grid => "QGridLayout",
+        LayoutKind::Form => "QFormLayout",
+        LayoutKind::Other => "QVBoxLayout",
+    }
+}
+
+fn unique_layout_name(root: &Element, kind: LayoutKind) -> String {
+    let mut names = Vec::new();
+    collect_element_names(root, &mut names);
+    let base = match kind {
+        LayoutKind::VBox => "verticalLayout",
+        LayoutKind::HBox => "horizontalLayout",
+        LayoutKind::Grid => "gridLayout",
+        LayoutKind::Form => "formLayout",
+        LayoutKind::Other => "layout",
+    };
+    let mut index = 1;
+    loop {
+        let candidate = format!("{base}{index}");
+        if !names.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn collect_element_names(element: &Element, names: &mut Vec<String>) {
+    if let Some(name) = element.attributes.get("name") {
+        names.push(name.clone());
+    }
+    for child in &element.children {
+        if let Some(child) = child.as_element() {
+            collect_element_names(child, names);
+        }
+    }
+}
+
 fn build_widget(kind: WidgetKind, name: &str) -> Element {
     let mut widget = Element::new("widget");
     widget
@@ -1868,5 +2037,18 @@ mod tests {
             .unwrap();
         assert!(designer.form.find(&path).unwrap().layout_managed);
         assert!(!designer.form.layout_managed);
+    }
+
+    #[test]
+    fn switches_and_breaks_layout() {
+        let mut designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SAMPLE.to_owned()).unwrap();
+        let root = designer.form.path.clone();
+        assert!(set_layout(&mut designer.root, &root, Some(LayoutKind::Grid)));
+        assert!(designer.serialize().contains("QGridLayout"));
+        assert!(set_layout(&mut designer.root, &root, None));
+        let out = designer.serialize();
+        assert!(!out.contains("<layout"));
+        assert!(out.contains("geometry"));
     }
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::build::{BuildJob, PreviewJob};
-use crate::designer::{self, Hit, UiDesigner, WidgetKind};
+use crate::designer::{self, Hit, LayoutKind, UiDesigner, WidgetKind};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
@@ -452,6 +452,16 @@ impl FrameApp {
         );
         self.with_designer_edit(|designer| {
             designer::set_property(&mut designer.root, &path, "geometry", &value)
+        });
+    }
+
+    pub fn designer_set_layout(&mut self, kind: Option<LayoutKind>) {
+        let selected = self.designer.as_ref().and_then(|d| d.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        self.with_designer_edit(|designer| {
+            designer::set_layout(&mut designer.root, &path, kind)
         });
     }
 

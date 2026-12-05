@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use crate::app::{DesignerGesture, DesignerView, FrameApp};
-use crate::designer;
+use crate::designer::{self, LayoutKind};
 use crate::editor;
 use crate::model::{FileKind, Mode};
 use crate::project::{FileNode, Project};
@@ -933,6 +933,9 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                 node.class.clone(),
                 node.props.clone(),
                 node.geometry,
+                !node.is_layout
+                    && (node.layout.is_some() || !node.children.is_empty())
+                    && !matches!(node.class.as_str(), "QTabWidget"),
             )
         });
     let props_rect = Rect::from_min_max(
@@ -944,7 +947,7 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
             .id_salt("designer-properties")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let Some((name, class, props, geometry)) = &info else {
+                let Some((name, class, props, geometry, can_layout)) = &info else {
                     ui.label(
                         egui::RichText::new("Выберите виджет")
                             .font(golos_medium(11.0))
@@ -975,6 +978,28 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                     }
                 });
                 ui.add_space(6.0);
+                if *can_layout {
+                    ui.label(
+                        egui::RichText::new("Лейаут")
+                            .font(golos_medium(11.0))
+                            .color(SUB),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("HBox").clicked() {
+                            app.designer_set_layout(Some(LayoutKind::HBox));
+                        }
+                        if ui.small_button("VBox").clicked() {
+                            app.designer_set_layout(Some(LayoutKind::VBox));
+                        }
+                        if ui.small_button("Grid").clicked() {
+                            app.designer_set_layout(Some(LayoutKind::Grid));
+                        }
+                        if ui.small_button("Без").clicked() {
+                            app.designer_set_layout(None);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     egui::RichText::new("objectName")
                         .font(golos_medium(11.0))
