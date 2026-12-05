@@ -103,6 +103,10 @@ pub struct FrameApp {
     pub designer_error: Option<String>,
     pub designer_hits: Vec<Hit>,
     pub designer_drag: Option<WidgetKind>,
+    pub designer_zoom: f32,
+    pub designer_pan: egui::Vec2,
+    pub designer_snap: bool,
+    pub designer_preview: bool,
     pub start_error: Option<String>,
 }
 
@@ -159,6 +163,10 @@ impl FrameApp {
             designer_error: None,
             designer_hits: Vec::new(),
             designer_drag: None,
+            designer_zoom: 0.0,
+            designer_pan: egui::Vec2::ZERO,
+            designer_snap: true,
+            designer_preview: false,
             start_error: None,
         };
 
@@ -1285,17 +1293,19 @@ impl eframe::App for FrameApp {
                         .show(ui, |ui| ui::console(self, ui));
                 }
 
-                egui::Panel::left("sidebar")
-                    .default_size(224.0)
-                    .min_size(224.0)
-                    .max_size(224.0)
-                    .resizable(false)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(crate::theme::RAIL)
-                            .inner_margin(egui::Margin::ZERO),
-                    )
-                    .show(ui, |ui| ui::sidebar(self, ui));
+                if !(self.mode == Mode::Widgets && self.designer_preview) {
+                    egui::Panel::left("sidebar")
+                        .default_size(224.0)
+                        .min_size(224.0)
+                        .max_size(224.0)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::theme::RAIL)
+                                .inner_margin(egui::Margin::ZERO),
+                        )
+                        .show(ui, |ui| ui::sidebar(self, ui));
+                }
 
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(crate::theme::BG))

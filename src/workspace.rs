@@ -462,24 +462,58 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
 }
 
+fn designer_button(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    active: bool,
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("designer", id)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        golos_medium(10.0),
+        if active {
+            AMBER
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            QUIET
+        },
+    );
+    resp.clicked()
+}
+
 fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap();
-    let inspector_w = 256.0;
+    let preview = app.designer_preview;
+    let inspector_w = if preview { 0.0 } else { 256.0 };
     let canvas = Rect::from_min_size(
         area.min,
-        Vec2::new((area.width() - inspector_w - 1.0).max(320.0), area.height()),
+        Vec2::new(
+            (area.width() - inspector_w - if preview { 0.0 } else { 1.0 }).max(320.0),
+            area.height(),
+        ),
     );
     let inspector = Rect::from_min_size(
         Pos2::new(canvas.right() + 1.0, area.top()),
-        Vec2::new((area.right() - canvas.right() - 1.0).max(160.0), area.height()),
+        Vec2::new((area.right() - canvas.right() - 1.0).max(0.0), area.height()),
     );
-    ui.painter().line_segment(
-        [
-            Pos2::new(canvas.right(), area.top()),
-            Pos2::new(canvas.right(), area.bottom()),
-        ],
-        Stroke::new(1.0, LINE),
-    );
+    if !preview {
+        ui.painter().line_segment(
+            [
+                Pos2::new(canvas.right(), area.top()),
+                Pos2::new(canvas.right(), area.bottom()),
+            ],
+            Stroke::new(1.0, LINE),
+        );
+    }
 
     let header = Rect::from_min_size(canvas.min, Vec2::new(canvas.width(), 40.0));
     let p = ui.painter().clone();
@@ -501,28 +535,39 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     p.text(
         Pos2::new(header.left() + 32.0, header.center().y),
         Align2::LEFT_CENTER,
-        "Конструктор формы",
+        if preview { "Просмотр формы" } else { "Конструктор формы" },
         golos_medium(12.0),
         SUB,
     );
-    let xml_btn = Rect::from_min_size(
-        Pos2::new(header.right() - 16.0 - 58.0, header.center().y - 13.0),
-        Vec2::new(58.0, 26.0),
+
+    let xml = Rect::from_min_size(
+        Pos2::new(header.right() - 16.0 - 54.0, header.center().y - 13.0),
+        Vec2::new(54.0, 26.0),
     );
-    let xml_resp = ui.interact(xml_btn, ui.scope_id().with("designer-xml"), Sense::click());
-    if xml_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    p.text(
-        xml_btn.center(),
-        Align2::CENTER_CENTER,
-        "XML",
-        golos_medium(11.0),
-        if xml_resp.hovered() { AMBER } else { SUB },
+    let prev = Rect::from_min_size(
+        Pos2::new(xml.left() - 8.0 - 74.0, header.center().y - 13.0),
+        Vec2::new(74.0, 26.0),
     );
-    if xml_resp.clicked() {
-        app.designer_toggle_view();
-    }
+    let snap = Rect::from_min_size(
+        Pos2::new(prev.left() - 8.0 - 64.0, header.center().y - 13.0),
+        Vec2::new(64.0, 26.0),
+    );
+    let fit = Rect::from_min_size(
+        Pos2::new(snap.left() - 8.0 - 34.0, header.center().y - 13.0),
+        Vec2::new(34.0, 26.0),
+    );
+    let plus = Rect::from_min_size(
+        Pos2::new(fit.left() - 8.0 - 22.0, header.center().y - 13.0),
+        Vec2::new(22.0, 26.0),
+    );
+    let zoom_label = Rect::from_min_size(
+        Pos2::new(plus.left() - 4.0 - 44.0, header.center().y - 13.0),
+        Vec2::new(44.0, 26.0),
+    );
+    let minus = Rect::from_min_size(
+        Pos2::new(zoom_label.left() - 4.0 - 22.0, header.center().y - 13.0),
+        Vec2::new(22.0, 26.0),
+    );
     let size_text = app
         .designer
         .as_ref()
@@ -530,10 +575,58 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         .map(|(_, _, width, height)| format!("{width} × {height}"))
         .unwrap_or_default();
     p.text(
-        Pos2::new(xml_btn.left() - 12.0, header.center().y),
+        Pos2::new(minus.left() - 12.0, header.center().y),
         Align2::RIGHT_CENTER,
         size_text,
         mono(11.0),
+        QUIET,
+    );
+
+    if designer_button(
+        ui,
+        &p,
+        xml,
+        "xml",
+        "XML",
+        app.designer_view == DesignerView::Xml,
+    ) {
+        app.designer_toggle_view();
+    }
+    if designer_button(ui, &p, prev, "preview", "Просмотр", preview) {
+        app.designer_preview = !preview;
+    }
+    if designer_button(ui, &p, snap, "snap", "Сетка 8", app.designer_snap) {
+        app.designer_snap = !app.designer_snap;
+    }
+    if designer_button(ui, &p, fit, "fit", "Fit", app.designer_zoom == 0.0) {
+        app.designer_zoom = 0.0;
+        app.designer_pan = Vec2::ZERO;
+    }
+    if designer_button(ui, &p, plus, "plus", "+", false) {
+        let zoom = if app.designer_zoom == 0.0 {
+            1.0
+        } else {
+            app.designer_zoom
+        };
+        app.designer_zoom = (zoom + 0.1).min(3.0);
+    }
+    if designer_button(ui, &p, minus, "minus", "-", false) {
+        let zoom = if app.designer_zoom == 0.0 {
+            1.0
+        } else {
+            app.designer_zoom
+        };
+        app.designer_zoom = (zoom - 0.1).max(0.25);
+    }
+    p.text(
+        zoom_label.center(),
+        Align2::CENTER_CENTER,
+        if app.designer_zoom == 0.0 {
+            "авто".to_owned()
+        } else {
+            format!("{:.0}%", app.designer_zoom * 100.0)
+        },
+        mono(10.0),
         QUIET,
     );
 
@@ -541,28 +634,55 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         Pos2::new(canvas.left(), header.bottom() + 1.0),
         canvas.max,
     );
+    let zoom = app.designer_zoom;
+    let pan = app.designer_pan;
     let hits = {
         let Some(designer) = &app.designer else {
             return;
         };
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            designer::render(ui, designer, designer.selected.as_deref())
+            designer::render(ui, designer, designer.selected.as_deref(), zoom, pan, preview)
         })
         .inner
     };
-    let resp = ui.interact(body, ui.scope_id().with("designer-canvas"), Sense::click());
-    if resp.clicked() {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            if let Some(hit) = hits.iter().rev().find(|hit| hit.rect.contains(pos)) {
-                app.designer_select(hit.path.clone());
+    if !preview {
+        let over = ui
+            .ctx()
+            .pointer_hover_pos()
+            .map(|pos| body.contains(pos))
+            .unwrap_or(false);
+        if over {
+            if ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+                let delta = ui.input(|i| i.pointer.delta());
+                app.designer_pan += delta;
+            }
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if ui.input(|i| i.modifiers.ctrl) && scroll != 0.0 {
+                let zoom = if app.designer_zoom == 0.0 {
+                    1.0
+                } else {
+                    app.designer_zoom
+                };
+                app.designer_zoom = (zoom + scroll * 0.0015).clamp(0.25, 3.0);
+            }
+        }
+        let resp = ui.interact(body, ui.scope_id().with("designer-canvas"), Sense::click());
+        if resp.clicked() {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if let Some(hit) = hits.iter().rev().find(|hit| hit.rect.contains(pos)) {
+                    app.designer_select(hit.path.clone());
+                }
             }
         }
     }
     app.designer_hits = hits;
-    ui.scope_builder(UiBuilder::new().max_rect(inspector), |ui| {
-        draw_inspector(ui, app);
-    });
+    if !preview {
+        ui.scope_builder(UiBuilder::new().max_rect(inspector), |ui| {
+            draw_inspector(ui, app);
+        });
+    }
 }
+
 
 fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
     let full = ui.max_rect();

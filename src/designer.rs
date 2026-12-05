@@ -1064,21 +1064,27 @@ pub fn render(
     ui: &mut egui::Ui,
     designer: &UiDesigner,
     selected: Option<&[usize]>,
+    zoom: f32,
+    pan: Vec2,
+    preview: bool,
 ) -> Vec<Hit> {
     let canvas = ui.available_rect_before_wrap();
     let painter = ui.painter().clone();
     painter.rect_filled(canvas, 0, theme::BG);
+    let painter = painter.with_clip_rect(canvas);
+    let selected = if preview { None } else { selected };
 
     let form = &designer.form;
     let (form_w, form_h) = form_size(form);
-    let scale = ((canvas.width() - 80.0) / form_w)
+    let fit = ((canvas.width() - 80.0) / form_w)
         .min((canvas.height() - 80.0) / form_h)
-        .clamp(0.25, 1.0);
+        .clamp(0.1, 2.0);
+    let scale = if zoom > 0.0 { zoom } else { fit };
     let width = form_w * scale;
     let height = form_h * scale;
     let origin = Pos2::new(
-        canvas.center().x - width / 2.0,
-        canvas.center().y - height / 2.0,
+        canvas.center().x + pan.x - width / 2.0,
+        canvas.center().y + pan.y - height / 2.0,
     );
     let form_rect = Rect::from_min_size(origin, Vec2::new(width, height));
     let root_sheets: Vec<String> = form
@@ -1100,20 +1106,22 @@ pub fn render(
         .unwrap_or(CornerRadius::same(8));
     let form_fg = readable(form_style.fg.unwrap_or(FORM_TEXT), form_bg);
 
-    painter.text(
-        Pos2::new(form_rect.left(), form_rect.top() - 14.0),
-        Align2::LEFT_BOTTOM,
-        &form.name,
-        theme::mono(10.0),
-        theme::SUB,
-    );
-    painter.text(
-        Pos2::new(form_rect.right(), form_rect.top() - 14.0),
-        Align2::RIGHT_BOTTOM,
-        &form.class,
-        theme::mono(10.0),
-        theme::QUIET,
-    );
+    if !preview {
+        painter.text(
+            Pos2::new(form_rect.left(), form_rect.top() - 14.0),
+            Align2::LEFT_BOTTOM,
+            &form.name,
+            theme::mono(10.0),
+            theme::SUB,
+        );
+        painter.text(
+            Pos2::new(form_rect.right(), form_rect.top() - 14.0),
+            Align2::RIGHT_BOTTOM,
+            &form.class,
+            theme::mono(10.0),
+            theme::QUIET,
+        );
+    }
 
     painter.rect_filled(
         form_rect.translate(Vec2::new(0.0, 2.0)),
