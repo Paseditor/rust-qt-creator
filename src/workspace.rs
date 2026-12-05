@@ -978,6 +978,18 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                     }
                 });
                 ui.add_space(6.0);
+                if class == "QTabWidget" {
+                    if ui
+                        .button(
+                            egui::RichText::new("Добавить вкладку")
+                                .font(golos_medium(10.0)),
+                        )
+                        .clicked()
+                    {
+                        app.designer_add_tab_page();
+                    }
+                    ui.add_space(4.0);
+                }
                 if *can_layout {
                     ui.label(
                         egui::RichText::new("Лейаут")

@@ -239,6 +239,15 @@ fn parse_widget(
                     .and_then(parse_rect);
                 continue;
             }
+            if matches!(
+                property.as_str(),
+                "minimumSize" | "maximumSize" | "sizeHint"
+            ) {
+                if let Some(value) = size_value(child) {
+                    props.insert(property.clone(), value);
+                }
+                continue;
+            }
             let Some(value) = scalar_value(child) else {
                 continue;
             };
@@ -467,6 +476,43 @@ fn scalar_value(element: &Element) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn size_value(property: &Element) -> Option<String> {
+    let size = property
+        .children
+        .iter()
+        .filter_map(|child| child.as_element())
+        .find(|element| element.name == "size")?;
+    let mut width = 0;
+    let mut height = 0;
+    for child in &size.children {
+        let Some(child) = child.as_element() else {
+            continue;
+        };
+        let value = child_text(child).parse::<i32>().ok()?;
+        match child.name.as_str() {
+            "width" => width = value,
+            "height" => height = value,
+            _ => {}
+        }
+    }
+    Some(format!("{width},{height}"))
+}
+
+fn parse_size(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.trim().split_once(',')?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
+fn size_element(width: i32, height: i32) -> Element {
+    let mut size = Element::new("size");
+    for (tag, value) in [("width", width), ("height", height)] {
+        let mut node = Element::new(tag);
+        node.children.push(XMLNode::Text(value.to_string()));
+        size.children.push(XMLNode::Element(node));
+    }
+    size
+}
+
 pub fn node_at<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
     let mut current = root;
     for &index in path {
@@ -555,6 +601,34 @@ pub fn set_property(root: &mut Element, widget_path: &[usize], name: &str, value
             .push(XMLNode::Element(rect_element(x, y, width, height)));
         return true;
     }
+    if matches!(
+        name,
+        "minimumSize" | "maximumSize" | "sizeHint"
+    ) {
+        let Some((width, height)) = parse_size(value) else {
+            return false;
+        };
+        let index = match property_index(widget, name) {
+            Some(index) => index,
+            None => {
+                let mut property = Element::new("property");
+                property
+                    .attributes
+                    .insert("name".to_owned(), name.to_owned());
+                widget.children.push(XMLNode::Element(property));
+                widget.children.len() - 1
+            }
+        };
+        let Some(property) = widget
+            .children
+            .get_mut(index)
+            .and_then(XMLNode::as_mut_element)
+        else {
+            return false;
+        };
+        property.children = vec![XMLNode::Element(size_element(width, height))];
+        return true;
+    }
 
     let bool_value = matches!(
         name,
@@ -634,6 +708,48 @@ pub fn delete_widget(root: &mut Element, widget_path: &[usize]) -> bool {
     } else {
         remove_child(root, widget_path)
     }
+}
+
+pub fn add_tab_page(
+    root: &mut Element,
+    tab_widget_path: &[usize],
+) -> Option<Vec<usize>> {
+    let tab = node_at_mut(root, tab_widget_path)?;
+    let name = tab
+        .attributes
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| "tabWidget".to_owned());
+    let count = tab
+        .children
+        .iter()
+        .filter(|child| {
+            child
+                .as_element()
+                .map(|element| element.name == "widget")
+                .unwrap_or(false)
+        })
+        .count();
+    let mut page = Element::new("widget");
+    page.attributes
+        .insert("class".to_owned(), "QWidget".to_owned());
+    page.attributes
+        .insert("name".to_owned(), format!("{name}Page{}", count + 1));
+    let mut attribute = Element::new("attribute");
+    attribute
+        .attributes
+        .insert("name".to_owned(), "title".to_owned());
+    let mut title = Element::new("string");
+    title
+        .children
+        .push(XMLNode::Text(format!("Tab {}", count + 1)));
+    attribute.children.push(XMLNode::Element(title));
+    page.children.push(XMLNode::Element(attribute));
+    let index = tab.children.len();
+    tab.children.push(XMLNode::Element(page));
+    let mut path = tab_widget_path.to_vec();
+    path.push(index);
+    Some(path)
 }
 
 pub fn duplicate_widget(root: &mut Element, widget_path: &[usize]) -> Option<Vec<usize>> {
@@ -1944,7 +2060,7 @@ fn preferred_size(node: &UiNode, painter: &egui::Painter, scale: f32) -> (f32, f
             .size()
             .x
     };
-    match node.class.as_str() {
+    let (mut width, mut height) = match node.class.as_str() {
         "QLabel" => (text_w(&display_text(node), 11.0) + 8.0 * scale, 20.0 * scale),
         "Spacer" => node
             .geometry
@@ -1982,7 +2098,20 @@ fn preferred_size(node: &UiNode, painter: &egui::Painter, scale: f32) -> (f32, f
                 (120.0 * scale, 40.0 * scale)
             }
         }
+    };
+    if let Some((hint_w, hint_h)) = node.props.get("sizeHint").and_then(|value| parse_size(value)) {
+        width = hint_w as f32 * scale;
+        height = hint_h as f32 * scale;
     }
+    if let Some((min_w, min_h)) = node
+        .props
+        .get("minimumSize")
+        .and_then(|value| parse_size(value))
+    {
+        width = width.max(min_w as f32 * scale);
+        height = height.max(min_h as f32 * scale);
+    }
+    (width, height)
 }
 
 fn preferred_container(node: &UiNode, painter: &egui::Painter, scale: f32) -> (f32, f32) {
@@ -2267,5 +2396,25 @@ mod tests {
         assert!(out.contains("QTabWidget"));
         assert!(out.contains("Page1"));
         assert!(out.contains("Tab 1"));
+    }
+
+    #[test]
+    fn adds_tab_page() {
+        let mut designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SAMPLE.to_owned()).unwrap();
+        let root = designer.form.path.clone();
+        let layout = designer.form.layout_path.clone().unwrap();
+        let tab = add_widget(
+            &mut designer.root,
+            &root,
+            Some(&layout),
+            WidgetKind::TabWidget,
+            None,
+        )
+        .unwrap();
+        add_tab_page(&mut designer.root, &tab).unwrap();
+        let out = designer.serialize();
+        assert!(out.contains("Page3"));
+        assert!(out.contains("Tab 3"));
     }
 }
