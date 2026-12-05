@@ -10,11 +10,15 @@ param(
     [int]$Click2X = -1,
     [int]$Click2Y = -1,
     [int]$Wait2Ms = 900,
+    [int]$Click3X = -1,
+    [int]$Click3Y = -1,
+    [int]$Wait3Ms = 900,
     [int]$DragX1 = -1,
     [int]$DragY1 = -1,
     [int]$DragX2 = -1,
     [int]$DragY2 = -1,
-    [string]$Type = ""
+    [string]$Type = "",
+    [string]$ErrorLog = ""
 )
 
 Add-Type @"
@@ -39,7 +43,12 @@ elseif ($Project) { $env:FRAME_OPEN_PROJECT = "1" }
 else { Remove-Item Env:FRAME_OPEN_PROJECT -ErrorAction SilentlyContinue }
 if ($Mode -ne "") { $env:FRAME_MODE = $Mode } else { Remove-Item Env:FRAME_MODE -ErrorAction SilentlyContinue }
 
-$p = Start-Process -FilePath "$PSScriptRoot\..\target\debug\frame.exe" -PassThru
+if ($ErrorLog -ne "") {
+    Remove-Item $ErrorLog -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath "$PSScriptRoot\..\target\debug\frame.exe" -PassThru -RedirectStandardError $ErrorLog
+} else {
+    $p = Start-Process -FilePath "$PSScriptRoot\..\target\debug\frame.exe" -PassThru
+}
 $h = [IntPtr]::Zero
 for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 250
@@ -77,6 +86,7 @@ if ($ClickX -ge 0 -and $ClickY -ge 0) {
     [WinShot]::ClientToScreen($h, [ref]$cp) | Out-Null
     [WinShot]::SetCursorPos($cp.X, $cp.Y) | Out-Null
     [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
     [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds $WaitMs
 }
@@ -87,8 +97,20 @@ if ($Click2X -ge 0 -and $Click2Y -ge 0) {
     [WinShot]::ClientToScreen($h, [ref]$cp2) | Out-Null
     [WinShot]::SetCursorPos($cp2.X, $cp2.Y) | Out-Null
     [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
     [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds $Wait2Ms
+}
+
+if ($Click3X -ge 0 -and $Click3Y -ge 0) {
+    $cp3 = New-Object WinShot+POINT
+    $cp3.X = $Click3X; $cp3.Y = $Click3Y
+    [WinShot]::ClientToScreen($h, [ref]$cp3) | Out-Null
+    [WinShot]::SetCursorPos($cp3.X, $cp3.Y) | Out-Null
+    [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds $Wait3Ms
 }
 
 if ($Type -ne "") {
