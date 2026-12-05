@@ -8,6 +8,7 @@ use eframe::egui;
 
 use crate::build::{BuildJob, PreviewJob};
 use crate::designer::{self, Hit, LayoutKind, UiDesigner, WidgetKind};
+use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
@@ -26,6 +27,12 @@ pub enum BuildState {
     Building,
     Success,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleTab {
+    Build,
+    Problems,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +112,7 @@ pub struct FrameApp {
     pub close_request: Option<usize>,
     pub console: Vec<String>,
     pub console_visible: bool,
+    pub console_tab: ConsoleTab,
     pub build_state: BuildState,
     pub build_job: Option<BuildJob>,
     pub run_child: Option<Child>,
@@ -126,6 +134,7 @@ pub struct FrameApp {
     pub designer_preview: bool,
     pub designer_gesture: Option<DesignerGesture>,
     pub designer_gesture_geom: Option<(i32, i32, i32, i32)>,
+    pub lsp: Option<LspClient>,
     pub start_error: Option<String>,
 }
 
@@ -167,6 +176,7 @@ impl FrameApp {
             close_request: None,
             console: Vec::new(),
             console_visible: false,
+            console_tab: ConsoleTab::Build,
             build_state: BuildState::Idle,
             build_job: None,
             run_child: None,
@@ -188,6 +198,7 @@ impl FrameApp {
             designer_preview: false,
             designer_gesture: None,
             designer_gesture_geom: None,
+            lsp: None,
             start_error: None,
         };
 
@@ -214,6 +225,7 @@ impl FrameApp {
     pub fn open_project(&mut self, root: PathBuf) {
         self.stop_run();
         self.stop_preview();
+        self.stop_lsp();
         self.build_job = None;
         match Project::open(root.clone()) {
             Ok(mut project) => {
@@ -240,6 +252,7 @@ impl FrameApp {
                 self.build_state = BuildState::Idle;
                 self.start_error = None;
                 self.open_initial_file();
+                self.start_lsp();
             }
             Err(err) => {
                 self.start_error = Some(format!(
@@ -343,6 +356,10 @@ impl FrameApp {
     pub fn remove_doc(&mut self, index: usize) {
         if index >= self.documents.len() {
             return;
+        }
+        let path = self.documents[index].path.clone();
+        if let Some(lsp) = &mut self.lsp {
+            lsp.close_document(&path);
         }
         self.documents.remove(index);
         if self.active_doc > index {
@@ -811,6 +828,7 @@ impl FrameApp {
 
         self.console.clear();
         self.console_visible = true;
+        self.console_tab = ConsoleTab::Build;
         self.build_state = BuildState::Building;
         self.build_job = Some(BuildJob::start(commands));
     }
@@ -865,6 +883,137 @@ impl FrameApp {
 
     pub fn is_running(&self) -> bool {
         self.run_child.is_some()
+    }
+
+    fn start_lsp(&mut self) {
+        if self.lsp.is_some() {
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(clangd) = lsp::find_clangd() else {
+            return;
+        };
+        let root = project.root.clone();
+        let build_dir = project.build_dir.clone();
+        let kit = self.settings.kit.as_ref();
+        let qt_bin = kit.map(|kit| kit.qt_bin.clone());
+        let driver = lsp::find_driver(kit.map(|kit| kit.make_bin.as_path()));
+        let compile_dir = lsp::prepare_compile_commands(
+            &root,
+            &build_dir,
+            qt_bin.as_deref(),
+            driver.as_deref(),
+        );
+        match LspClient::start(root, clangd, compile_dir, driver) {
+            Ok(client) => self.lsp = Some(client),
+            Err(err) => self.message(format!("clangd: {err}")),
+        }
+    }
+
+    fn stop_lsp(&mut self) {
+        self.lsp = None;
+    }
+
+    fn poll_lsp(&mut self, ctx: &egui::Context) {
+        let Some(lsp) = &mut self.lsp else {
+            return;
+        };
+        lsp.poll();
+        if lsp.initialized {
+            for doc in &self.documents {
+                if matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+                    lsp.sync_document(&doc.path, &doc.text);
+                }
+            }
+        }
+        if lsp.alive {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+    }
+
+    pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+        self.lsp
+            .as_ref()
+            .map(|lsp| lsp.diagnostics(path))
+            .unwrap_or_default()
+    }
+
+    pub fn problems(&self) -> Vec<(PathBuf, Diagnostic)> {
+        self.lsp
+            .as_ref()
+            .map(LspClient::all_diagnostics)
+            .unwrap_or_default()
+    }
+
+    pub fn lsp_state(&self) -> &'static str {
+        match &self.lsp {
+            None => "",
+            Some(lsp) if lsp.initialized => "clangd",
+            Some(lsp) if lsp.alive => "clangd…",
+            Some(_) => "clangd ×",
+        }
+    }
+
+    pub fn lsp_count(&self) -> usize {
+        self.lsp
+            .as_ref()
+            .map(LspClient::diagnostics_count)
+            .unwrap_or(0)
+    }
+
+    pub fn sorted_problems(&self) -> Vec<(PathBuf, Diagnostic)> {
+        let mut problems = self.problems();
+        problems.sort_by(|a, b| {
+            lsp::path_key(&a.0)
+                .cmp(&lsp::path_key(&b.0))
+                .then(a.1.line.cmp(&b.1.line))
+                .then(a.1.column.cmp(&b.1.column))
+        });
+        problems
+    }
+
+    pub fn next_problem(&mut self, direction: i8) {
+        let problems = self.sorted_problems();
+        if problems.is_empty() {
+            return;
+        }
+        let current = self
+            .documents
+            .get(self.active_doc)
+            .map(|doc| (lsp::path_key(&doc.path), doc.caret_line));
+        let index = if direction >= 0 {
+            problems
+                .iter()
+                .position(|(path, diagnostic)| match &current {
+                    Some((key, line)) => {
+                        let path = lsp::path_key(path);
+                        path > *key || (path == *key && diagnostic.line > *line)
+                    }
+                    None => true,
+                })
+                .unwrap_or(0)
+        } else {
+            problems
+                .iter()
+                .enumerate()
+                .filter(|(_, (path, diagnostic))| match &current {
+                    Some((key, line)) => {
+                        let path = lsp::path_key(path);
+                        path < *key || (path == *key && diagnostic.line < *line)
+                    }
+                    None => true,
+                })
+                .map(|(index, _)| index)
+                .next_back()
+                .unwrap_or(problems.len() - 1)
+        };
+        let (path, diagnostic) = problems[index].clone();
+        self.open_file(path);
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            doc.goto_line = Some(diagnostic.line);
+        }
     }
 
     pub fn is_preview_running(&self) -> bool {
@@ -1277,6 +1426,7 @@ fn first_file(project: &Project, mode: Mode) -> Option<PathBuf> {
 impl Drop for FrameApp {
     fn drop(&mut self) {
         self.cleanup_embed();
+        self.stop_lsp();
         if let Some(target) = self.preview_target.take() {
             win32::kill_image(&target);
         }
@@ -1295,6 +1445,7 @@ impl eframe::App for FrameApp {
         self.drain_build(ui.ctx());
         self.drain_preview(ui.ctx());
         self.check_run(ui.ctx());
+        self.poll_lsp(ui.ctx());
 
         let ctrl = ui.input(|i| i.modifiers.ctrl);
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
@@ -1302,6 +1453,10 @@ impl eframe::App for FrameApp {
         }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_active();
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::F8)) {
+            let direction = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+            self.next_problem(direction);
         }
         if self.screen == Screen::Project
             && self.mode == Mode::Widgets

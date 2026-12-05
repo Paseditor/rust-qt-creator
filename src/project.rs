@@ -27,6 +27,10 @@ pub struct Project {
 impl Project {
     pub fn open(root: PathBuf) -> io::Result<Self> {
         let root = fs::canonicalize(&root).unwrap_or(root);
+        // canonicalize on Windows adds the \\?\ prefix; the tree and editors
+        // are easier to work with without it.
+        let root_text = root.to_string_lossy().to_string();
+        let root = PathBuf::from(root_text.strip_prefix(r"\\?\").unwrap_or(&root_text));
         if !root.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

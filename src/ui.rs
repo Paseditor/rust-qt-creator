@@ -5,7 +5,8 @@ use eframe::egui::{
     UiBuilder, Vec2,
 };
 
-use crate::app::{BuildState, FrameApp, Screen};
+use crate::app::{BuildState, ConsoleTab, FrameApp, Screen};
+use crate::lsp::Severity;
 use crate::model::{FileKind, Mode};
 use crate::settings::Kit;
 use crate::theme::*;
@@ -493,6 +494,41 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
                 "Консоль" => app.console_visible = !app.console_visible,
                 _ => app.open_settings(),
             }
+        }
+    }
+
+    let state = app.lsp_state();
+    if !state.is_empty() {
+        let count = app.lsp_count();
+        let label = if count > 0 {
+            format!("{state} · {count}")
+        } else {
+            state.to_owned()
+        };
+        let rect = Rect::from_min_size(
+            Pos2::new(bar.left() + 314.0, cy - 11.0),
+            Vec2::new(112.0, 22.0),
+        );
+        let resp = ui.interact(rect, ui.scope_id().with("status-problems"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.text(
+            Pos2::new(bar.left() + 322.0, cy),
+            Align2::LEFT_CENTER,
+            &label,
+            mono(11.0),
+            if resp.hovered() {
+                TEXT
+            } else if count > 0 {
+                ERROR
+            } else {
+                QUIET
+            },
+        );
+        if resp.clicked() && count > 0 {
+            app.console_visible = true;
+            app.console_tab = ConsoleTab::Problems;
         }
     }
 
@@ -1041,13 +1077,58 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
         [header.left_bottom(), header.right_bottom()],
         Stroke::new(1.0, LINE),
     );
-    p.text(
-        Pos2::new(header.left() + 12.0, header.center().y),
-        Align2::LEFT_CENTER,
-        "Сборка",
-        golos_medium(12.0),
-        SUB,
-    );
+
+    let problem_count = app.problems().len();
+    let tabs = [
+        (ConsoleTab::Build, "Сборка".to_owned()),
+        (
+            ConsoleTab::Problems,
+            if problem_count > 0 {
+                format!("Проблемы {problem_count}")
+            } else {
+                "Проблемы".to_owned()
+            },
+        ),
+    ];
+    let mut tab_x = header.left() + 12.0;
+    for (tab, label) in tabs {
+        let width = 60.0 + label.chars().count().saturating_sub(7) as f32 * 6.0;
+        let rect = Rect::from_min_size(
+            Pos2::new(tab_x, header.center().y - 11.0),
+            Vec2::new(width, 22.0),
+        );
+        let resp = ui.allocate_rect(rect, Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let active = app.console_tab == tab;
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &label,
+            golos_medium(11.0),
+            if active {
+                TEXT
+            } else if resp.hovered() {
+                AMBER
+            } else {
+                QUIET
+            },
+        );
+        if active {
+            p.line_segment(
+                [
+                    Pos2::new(rect.left() + 6.0, rect.bottom() + 2.0),
+                    Pos2::new(rect.right() - 6.0, rect.bottom() + 2.0),
+                ],
+                Stroke::new(2.0, AMBER),
+            );
+        }
+        if resp.clicked() {
+            app.console_tab = tab;
+        }
+        tab_x = rect.right() + 8.0;
+    }
 
     let clear = Rect::from_min_size(
         Pos2::new(header.right() - 92.0, header.center().y - 11.0),
@@ -1057,7 +1138,7 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
         Pos2::new(header.right() - 26.0, header.center().y - 11.0),
         Vec2::new(18.0, 22.0),
     );
-    let clear_resp = ui.interact(clear, ui.scope_id().with("console-clear"), Sense::click());
+    let clear_resp = ui.allocate_rect(clear, Sense::click());
     if clear_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1068,7 +1149,7 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
         golos_medium(11.0),
         if clear_resp.hovered() { TEXT } else { QUIET },
     );
-    let close_resp = ui.interact(close, ui.scope_id().with("console-close"), Sense::click());
+    let close_resp = ui.allocate_rect(close, Sense::click());
     if close_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1084,6 +1165,11 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
     if close_resp.clicked() {
         app.console_visible = false;
+    }
+
+    if app.console_tab == ConsoleTab::Problems {
+        problems(app, ui);
+        return;
     }
 
     if app.console.is_empty() {
@@ -1115,6 +1201,68 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(line).font(mono(11.0)).color(color));
             }
         });
+}
+
+fn problems(app: &mut FrameApp, ui: &mut egui::Ui) {
+    let problems = app.sorted_problems();
+    if problems.is_empty() {
+        ui.label(
+            egui::RichText::new("Проблем не найдено")
+                .font(mono(11.0))
+                .color(QUIET),
+        );
+        return;
+    }
+    let root = app.project.as_ref().map(|project| project.root.clone());
+    let mut jump = None;
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    for (path, diagnostic) in &problems {
+        let relative = root
+            .as_ref()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let color = match diagnostic.severity {
+            Severity::Error => ERROR,
+            Severity::Warning => AMBER,
+            Severity::Info | Severity::Hint => TEAL,
+        };
+        let message = diagnostic.message.replace('\n', " ");
+        let text = format!(
+            "● {relative}:{}:{}  {message}",
+            diagnostic.line, diagnostic.column
+        );
+        let (row, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 18.0),
+            Sense::hover(),
+        );
+        let response = ui.interact(
+            row,
+            ui.make_persistent_id(("problem", path.clone(), diagnostic.line)),
+            Sense::click(),
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().rect_filled(row, 0, SELECT);
+        }
+        ui.painter().text(
+            Pos2::new(row.left() + 4.0, row.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            mono(11.0),
+            if response.hovered() { TEXT } else { color },
+        );
+        if response.clicked() {
+            jump = Some((path.clone(), diagnostic.line));
+        }
+    }
+    if let Some((path, line)) = jump {
+        app.open_file(path);
+        if let Some(doc) = app.documents.get_mut(app.active_doc) {
+            doc.goto_line = Some(line);
+        }
+    }
 }
 
 pub fn settings_window(app: &mut FrameApp, ctx: &egui::Context) {

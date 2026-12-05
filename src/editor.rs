@@ -1,7 +1,8 @@
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, TextBuffer, TextEdit, UiBuilder,
+    self, Align2, Color32, FontId, Pos2, Rect, Stroke, TextBuffer, TextEdit, UiBuilder,
 };
 
+use crate::lsp::{Diagnostic, Severity};
 use crate::model::Lang;
 use crate::theme::{self, AMBER, DIM, FIELD, GREEN, TEAL, TEXT, VIOLET};
 
@@ -231,7 +232,14 @@ pub fn highlight(text: &str, lang: Lang) -> egui::text::LayoutJob {
     job
 }
 
-pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line: &mut usize) -> bool {
+pub fn code_editor(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    lang: Lang,
+    caret_line: &mut usize,
+    diagnostics: &[Diagnostic],
+    goto_line: Option<usize>,
+) -> bool {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
 
@@ -294,16 +302,80 @@ pub fn code_editor(ui: &mut egui::Ui, text: &mut String, lang: Lang, caret_line:
                     .text_color(TEXT)
                     .layouter(&mut layouter)
                     .show(ui);
+                let mut out = out;
                 if let Some(range) = out.cursor_range {
                     let idx = range.primary.index.0;
-                    *caret_line =
-                        text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
+                    if goto_line.is_none() {
+                        *caret_line =
+                            text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
+                    }
+                }
+                if let Some(line) = goto_line {
+                    let index: usize = text
+                        .split('\n')
+                        .take(line.saturating_sub(1))
+                        .map(|part| part.chars().count() + 1)
+                        .sum();
+                    let index = index.min(text.chars().count());
+                    out.state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(index),
+                        )));
+                    out.state.store(ui.ctx(), out.response.id);
+                    out.response.request_focus();
+                    *caret_line = line;
+                }
+                if !diagnostics.is_empty() {
+                    draw_diagnostics(ui, edit_rect, text, diagnostics);
                 }
                 out.response.changed()
             })
             .inner
         })
         .inner
+}
+
+fn draw_diagnostics(
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    diagnostics: &[Diagnostic],
+) {
+    let char_width = ui
+        .painter()
+        .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
+        .size()
+        .x;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let painter = ui.painter();
+    for diagnostic in diagnostics {
+        if diagnostic.line == 0 || diagnostic.line > lines.len() {
+            continue;
+        }
+        let line_text = lines[diagnostic.line - 1];
+        let chars = line_text.chars().count();
+        let start = diagnostic.column.saturating_sub(1).min(chars);
+        let end = if diagnostic.end_line == diagnostic.line {
+            diagnostic.end_column.saturating_sub(1)
+        } else {
+            chars
+        }
+        .clamp(start, chars.max(start + 1));
+        let y = rect.top() + (diagnostic.line - 1) as f32 * LINE_HEIGHT + LINE_HEIGHT - 4.0;
+        let color = match diagnostic.severity {
+            Severity::Error => theme::ERROR,
+            Severity::Warning => AMBER,
+            Severity::Info | Severity::Hint => TEAL,
+        };
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + start as f32 * char_width, y),
+                Pos2::new(rect.left() + end as f32 * char_width, y),
+            ],
+            Stroke::new(2.0, color),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -31,12 +31,27 @@ fn empty_state(ui: &mut egui::Ui, text: &str) {
 
 fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     let index = app.active_doc;
+    let diagnostics = app
+        .documents
+        .get(index)
+        .map(|doc| app.diagnostics_for(&doc.path))
+        .unwrap_or_default();
     let Some(doc) = app.documents.get_mut(index) else {
         empty_state(ui, "Нет открытых файлов");
         return;
     };
     let lang = doc.kind.lang();
-    let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+    let changed = editor::code_editor(
+        ui,
+        &mut doc.text,
+        lang,
+        &mut doc.caret_line,
+        &diagnostics,
+        doc.goto_line,
+    );
+    if doc.goto_line.is_some() {
+        doc.goto_line = None;
+    }
     if changed {
         doc.dirty = true;
     }
@@ -78,7 +93,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         };
         let lang = doc.kind.lang();
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+            let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], None);
             if changed {
                 doc.dirty = true;
             }
@@ -455,7 +470,7 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     let index = app.active_doc;
     if let Some(doc) = app.documents.get_mut(index) {
         let lang = doc.kind.lang();
-        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], None);
         if changed {
             doc.dirty = true;
         }

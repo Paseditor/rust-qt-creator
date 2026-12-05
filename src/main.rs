@@ -2,6 +2,7 @@ mod app;
 mod build;
 mod designer;
 mod editor;
+mod lsp;
 mod model;
 mod project;
 mod settings;
