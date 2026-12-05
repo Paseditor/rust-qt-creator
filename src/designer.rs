@@ -782,6 +782,284 @@ pub struct Hit {
     pub path: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Style {
+    bg: Option<Color32>,
+    fg: Option<Color32>,
+    border: Option<(Color32, f32)>,
+    radius: Option<f32>,
+    font_size: Option<f32>,
+    bold: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            bg: None,
+            fg: Some(FORM_TEXT),
+            border: None,
+            radius: None,
+            font_size: None,
+            bold: false,
+        }
+    }
+}
+
+fn resolve_style(node: &UiNode, sheets: &[String], inherited: &Style) -> Style {
+    let mut style = Style {
+        bg: None,
+        fg: inherited.fg,
+        border: None,
+        radius: None,
+        font_size: inherited.font_size,
+        bold: inherited.bold,
+    };
+    for css in sheets {
+        for (selector, declarations) in parse_css_rules(css) {
+            if selector_matches(&selector, &node.class, &node.name) {
+                apply_css_declarations(&mut style, declarations);
+            }
+        }
+    }
+    style
+}
+
+fn parse_css_rules(css: &str) -> Vec<(String, String)> {
+    let mut cleaned = String::new();
+    let mut in_comment = false;
+    let mut previous = '\0';
+    for ch in css.chars() {
+        if in_comment {
+            if previous == '*' && ch == '/' {
+                in_comment = false;
+            }
+            previous = ch;
+            continue;
+        }
+        if previous == '/' && ch == '*' {
+            in_comment = true;
+            cleaned.pop();
+            previous = ch;
+            continue;
+        }
+        cleaned.push(ch);
+        previous = ch;
+    }
+
+    let mut rules = Vec::new();
+    let mut rest = cleaned.as_str();
+    while let Some(open) = rest.find('{') {
+        let selector = rest[..open].trim().to_owned();
+        let Some(close) = rest[open + 1..].find('}') else {
+            break;
+        };
+        let declarations = rest[open + 1..open + 1 + close].to_owned();
+        if !selector.is_empty() && !selector.starts_with('@') {
+            rules.push((selector, declarations));
+        }
+        rest = &rest[open + 1 + close + 1..];
+    }
+    rules
+}
+
+fn selector_matches(selector: &str, class: &str, name: &str) -> bool {
+    selector.split(',').any(|part| {
+        let part = part.trim();
+        if part.is_empty() || part.starts_with('@') {
+            return false;
+        }
+        let last = part
+            .split(|ch: char| ch.is_whitespace() || ch == '>' || ch == '+' || ch == '~')
+            .filter(|token| !token.is_empty())
+            .last()
+            .unwrap_or("");
+        let last = last.split(':').next().unwrap_or(last);
+        if last == "*" {
+            return true;
+        }
+        let (type_selector, name_selector) = match last.split_once('#') {
+            Some((type_selector, name_selector)) => (type_selector, Some(name_selector)),
+            None => (last, None),
+        };
+        if let Some(name_selector) = name_selector {
+            if name_selector != name {
+                return false;
+            }
+        }
+        if type_selector.is_empty() {
+            return true;
+        }
+        type_selector == class || type_selector == "QWidget"
+    })
+}
+
+fn apply_css_declarations(style: &mut Style, declarations: String) {
+    for declaration in declarations.split(';') {
+        let Some((property, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let property = property.trim().to_lowercase();
+        let value = value.trim().trim_end_matches("!important").trim();
+        if value.is_empty() {
+            continue;
+        }
+        match property.as_str() {
+            "background" | "background-color" => {
+                if let Some(color) = css_color(value) {
+                    style.bg = Some(color);
+                }
+            }
+            "color" => {
+                if let Some(color) = css_color(value) {
+                    style.fg = Some(color);
+                }
+            }
+            "border" => {
+                let trimmed = value.trim();
+                if trimmed == "none" || trimmed == "0" {
+                    style.border = None;
+                } else if let Some(border) = css_border(trimmed) {
+                    style.border = Some(border);
+                }
+            }
+            "border-color" => {
+                if let Some(color) = css_color(value) {
+                    style.border = Some((color, style.border.map(|(_, w)| w).unwrap_or(1.0)));
+                }
+            }
+            "border-width" => {
+                if let Some(width) = css_px(value) {
+                    style.border = Some((style.border.map(|(c, _)| c).unwrap_or(FORM_LINE), width));
+                }
+            }
+            "border-style" => {
+                if value.trim() == "none" {
+                    style.border = None;
+                }
+            }
+            "border-radius" => {
+                if let Some(radius) = css_px(value) {
+                    style.radius = Some(radius);
+                }
+            }
+            "font-size" => {
+                if let Some(size) = css_px(value) {
+                    style.font_size = Some(size);
+                }
+            }
+            "font-weight" => {
+                if value == "bold" || value.parse::<u32>().map(|w| w >= 600).unwrap_or(false) {
+                    style.bold = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn css_px(value: &str) -> Option<f32> {
+    value
+        .trim()
+        .trim_end_matches("px")
+        .trim()
+        .parse::<f32>()
+        .ok()
+}
+
+fn css_color(value: &str) -> Option<Color32> {
+    let value = value.trim().to_lowercase();
+    if let Some(hex) = value.strip_prefix('#') {
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
+                let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+                Some(Color32::from_rgb(r, g, b))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Color32::from_rgb(r, g, b))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Color32::from_rgb(r, g, b))
+            }
+            _ => None,
+        };
+    }
+    if value.starts_with("rgb") {
+        let inner = value.split_once('(')?.1.split_once(')')?.0;
+        let parts: Vec<f32> = inner
+            .split(',')
+            .filter_map(|part| part.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() >= 3 {
+            return Some(Color32::from_rgb(
+                parts[0].clamp(0.0, 255.0) as u8,
+                parts[1].clamp(0.0, 255.0) as u8,
+                parts[2].clamp(0.0, 255.0) as u8,
+            ));
+        }
+        return None;
+    }
+    let (r, g, b) = match value.as_str() {
+        "gold" => (255, 215, 0),
+        "gray" | "grey" => (128, 128, 128),
+        "white" => (255, 255, 255),
+        "black" => (0, 0, 0),
+        "red" => (255, 0, 0),
+        "green" => (0, 128, 0),
+        "blue" => (0, 0, 255),
+        "beige" => (245, 245, 220),
+        "orange" => (255, 165, 0),
+        "yellow" => (255, 255, 0),
+        "silver" => (192, 192, 192),
+        "lightgray" | "lightgrey" => (211, 211, 211),
+        "darkgray" | "darkgrey" => (169, 169, 169),
+        "transparent" => return Some(Color32::TRANSPARENT),
+        _ => return None,
+    };
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn css_border(value: &str) -> Option<(Color32, f32)> {
+    let mut width = 1.0;
+    let mut color = FORM_LINE;
+    for token in value.split_whitespace() {
+        if let Some(parsed) = css_px(token) {
+            width = parsed;
+        } else if let Some(parsed) = css_color(token) {
+            color = parsed;
+        }
+    }
+    (width > 0.0).then_some((color, width))
+}
+
+fn styled_font(style: &Style, base: f32, scale: f32) -> FontId {
+    let size = (style.font_size.unwrap_or(base) * scale).clamp(7.0, 24.0);
+    if style.bold {
+        theme::golos_medium(size)
+    } else {
+        FontId::proportional(size)
+    }
+}
+
+fn readable(fg: Color32, bg: Color32) -> Color32 {
+    let luminance = |color: Color32| {
+        0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32
+    };
+    if (luminance(fg) - luminance(bg)).abs() < 80.0 {
+        FORM_TEXT
+    } else {
+        fg
+    }
+}
+
+
 pub fn render(
     ui: &mut egui::Ui,
     designer: &UiDesigner,
@@ -803,6 +1081,24 @@ pub fn render(
         canvas.center().y - height / 2.0,
     );
     let form_rect = Rect::from_min_size(origin, Vec2::new(width, height));
+    let root_sheets: Vec<String> = form
+        .props
+        .get("styleSheet")
+        .filter(|css| !css.trim().is_empty())
+        .cloned()
+        .into_iter()
+        .collect();
+    let form_style = resolve_style(form, &root_sheets, &Style::default());
+    let form_bg = form_style.bg.unwrap_or(FORM_BG);
+    let form_border = form_style
+        .border
+        .map(|(color, border_width)| Stroke::new((border_width * scale).max(0.5), color))
+        .unwrap_or(Stroke::new(1.0, FORM_LINE));
+    let form_radius = form_style
+        .radius
+        .map(|radius| CornerRadius::same((radius * scale).clamp(0.0, 24.0) as u8))
+        .unwrap_or(CornerRadius::same(8));
+    let form_fg = readable(form_style.fg.unwrap_or(FORM_TEXT), form_bg);
 
     painter.text(
         Pos2::new(form_rect.left(), form_rect.top() - 14.0),
@@ -821,16 +1117,11 @@ pub fn render(
 
     painter.rect_filled(
         form_rect.translate(Vec2::new(0.0, 2.0)),
-        CornerRadius::same(8),
+        form_radius,
         Color32::from_black_alpha(45),
     );
-    painter.rect_filled(form_rect, CornerRadius::same(8), FORM_BG);
-    painter.rect_stroke(
-        form_rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, FORM_LINE),
-        StrokeKind::Inside,
-    );
+    painter.rect_filled(form_rect, form_radius, form_bg);
+    painter.rect_stroke(form_rect, form_radius, form_border, StrokeKind::Inside);
 
     let is_dialog = form.class.contains("Dialog") || form.class.contains("Wizard");
     let content = if is_dialog {
@@ -856,8 +1147,8 @@ pub fn render(
             Pos2::new(title_rect.left() + 12.0 * scale, title_rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            FontId::proportional((12.0 * scale).clamp(9.0, 13.0)),
-            FORM_TEXT,
+            styled_font(&form_style, 12.0, scale),
+            form_fg,
         );
         Rect::from_min_max(
             Pos2::new(form_rect.left(), title_rect.bottom()),
@@ -869,7 +1160,16 @@ pub fn render(
 
     let mut hits = Vec::new();
     let inner = content.shrink(9.0 * scale);
-    draw_children(&painter, form, inner, scale, selected, &mut hits);
+    draw_children(
+        &painter,
+        form,
+        inner,
+        scale,
+        selected,
+        &mut hits,
+        &form_style,
+        &root_sheets,
+    );
     hits
 }
 
@@ -880,14 +1180,18 @@ fn draw_children(
     scale: f32,
     selected: Option<&[usize]>,
     hits: &mut Vec<Hit>,
+    style: &Style,
+    sheets: &[String],
 ) {
     let Some(layout) = node.layout else {
         for child in &node.children {
             if child.is_layout {
-                draw_children(painter, child, rect, scale, selected, hits);
+                draw_children(painter, child, rect, scale, selected, hits, style, sheets);
             } else {
                 let child_rect = absolute_rect(child, rect, scale);
-                draw_node(painter, child, child_rect, scale, selected, hits);
+                draw_node(
+                    painter, child, child_rect, scale, selected, hits, style, sheets,
+                );
             }
         }
         return;
@@ -895,9 +1199,13 @@ fn draw_children(
     let rects = layout_rects(painter, layout, &node.children, rect, scale);
     for (child, child_rect) in rects {
         if child.is_layout {
-            draw_children(painter, child, child_rect, scale, selected, hits);
+            draw_children(
+                painter, child, child_rect, scale, selected, hits, style, sheets,
+            );
         } else {
-            draw_node(painter, child, child_rect, scale, selected, hits);
+            draw_node(
+                painter, child, child_rect, scale, selected, hits, style, sheets,
+            );
         }
     }
 }
@@ -909,21 +1217,42 @@ fn draw_node(
     scale: f32,
     selected: Option<&[usize]>,
     hits: &mut Vec<Hit>,
+    inherited: &Style,
+    sheets: &[String],
 ) {
     if node.is_layout {
-        draw_children(painter, node, rect, scale, selected, hits);
+        draw_children(
+            painter, node, rect, scale, selected, hits, inherited, sheets,
+        );
         return;
     }
+    let mut own_sheets = sheets.to_vec();
+    if let Some(css) = node
+        .props
+        .get("styleSheet")
+        .filter(|css| !css.trim().is_empty())
+    {
+        own_sheets.push(css.clone());
+    }
+    let style = resolve_style(node, &own_sheets, inherited);
+    let field_bg = style.bg.unwrap_or(FORM_FIELD);
+    let fg = readable(style.fg.unwrap_or(FORM_TEXT), field_bg);
+    let font = styled_font(&style, 11.0, scale);
+    let small = styled_font(&style, 9.0, scale);
+    let stroke = style
+        .border
+        .map(|(color, width)| Stroke::new((width * scale).max(0.5), color))
+        .unwrap_or(Stroke::new(1.0, FORM_LINE));
+    let radius = style
+        .radius
+        .map(|radius| CornerRadius::same((radius * scale).clamp(0.0, 20.0) as u8))
+        .unwrap_or(CornerRadius::same(3));
     hits.push(Hit {
         rect,
         path: node.path.clone(),
     });
     let outline_painter = painter;
     let painter = painter.with_clip_rect(rect);
-    let font = FontId::proportional((11.0 * scale).clamp(8.0, 12.0));
-    let small = FontId::proportional((9.0 * scale).clamp(7.0, 10.0));
-    let field = FORM_FIELD;
-    let line = Stroke::new(1.0, FORM_LINE);
 
     match node.class.as_str() {
         "QLabel" => {
@@ -932,23 +1261,23 @@ fn draw_node(
                 Align2::LEFT_CENTER,
                 display_text(node),
                 font,
-                FORM_TEXT,
+                fg,
             );
         }
         "QPushButton" => {
-            painter.rect_filled(rect, CornerRadius::same((4.0 * scale).max(2.0) as u8), field);
-            painter.rect_stroke(rect, CornerRadius::same(4), line, StrokeKind::Inside);
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 display_text(node),
                 font,
-                FORM_TEXT,
+                fg,
             );
         }
         "QLineEdit" | "QSpinBox" => {
-            painter.rect_filled(rect, CornerRadius::same(3), field);
-            painter.rect_stroke(rect, CornerRadius::same(3), line, StrokeKind::Inside);
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             let text = if node.text.is_empty() {
                 node.props
                     .get("placeholderText")
@@ -962,7 +1291,7 @@ fn draw_node(
                 Align2::LEFT_CENTER,
                 text,
                 font,
-                if node.text.is_empty() { FORM_MUTED } else { FORM_TEXT },
+                if node.text.is_empty() { FORM_MUTED } else { fg },
             );
             if node.class == "QSpinBox" {
                 let cx = rect.right() - 7.0 * scale;
@@ -974,14 +1303,14 @@ fn draw_node(
             }
         }
         "QComboBox" => {
-            painter.rect_filled(rect, CornerRadius::same(3), field);
-            painter.rect_stroke(rect, CornerRadius::same(3), line, StrokeKind::Inside);
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             painter.text(
                 Pos2::new(rect.left() + 6.0 * scale, rect.center().y),
                 Align2::LEFT_CENTER,
                 display_text(node),
                 font,
-                FORM_TEXT,
+                fg,
             );
             let cx = rect.right() - 8.0 * scale;
             let cy = rect.center().y;
@@ -1000,14 +1329,14 @@ fn draw_node(
                 Pos2::new(rect.left() + box_size / 2.0, rect.center().y),
                 Vec2::splat(box_size),
             );
-            painter.rect_filled(box_rect, CornerRadius::same(2), field);
-            painter.rect_stroke(box_rect, CornerRadius::same(2), line, StrokeKind::Inside);
+            painter.rect_filled(box_rect, CornerRadius::same(2), field_bg);
+            painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
             painter.text(
                 Pos2::new(box_rect.right() + 6.0 * scale, rect.center().y),
                 Align2::LEFT_CENTER,
                 display_text(node),
                 font,
-                FORM_TEXT,
+                fg,
             );
         }
         "QRadioButton" => {
@@ -1019,12 +1348,12 @@ fn draw_node(
                 Align2::LEFT_CENTER,
                 display_text(node),
                 font,
-                FORM_TEXT,
+                fg,
             );
         }
         "QTextEdit" | "QPlainTextEdit" => {
-            painter.rect_filled(rect, CornerRadius::same(3), field);
-            painter.rect_stroke(rect, CornerRadius::same(3), line, StrokeKind::Inside);
+            painter.rect_filled(rect, radius, field_bg);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             painter.text(
                 Pos2::new(rect.left() + 6.0 * scale, rect.top() + 6.0 * scale),
                 Align2::LEFT_TOP,
@@ -1034,25 +1363,30 @@ fn draw_node(
             );
         }
         "QGroupBox" => {
-            painter.rect_stroke(rect, CornerRadius::same(5), line, StrokeKind::Inside);
+            painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
             painter.text(
                 Pos2::new(rect.left() + 10.0 * scale, rect.top() + 2.0 * scale),
                 Align2::LEFT_CENTER,
                 display_text(node),
                 small,
-                FORM_TEXT,
+                fg,
             );
             let inner = Rect::from_min_max(
                 Pos2::new(rect.left() + 8.0 * scale, rect.top() + 16.0 * scale),
                 rect.max - Vec2::new(8.0, 8.0) * scale,
             );
-            draw_children(&painter, node, inner, scale, selected, hits);
+            draw_children(&painter, node, inner, scale, selected, hits, &style, &own_sheets);
         }
         "QFrame" => {
-            painter.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
+            painter.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Inside);
         }
         "QTabWidget" => {
             let tab_height = 26.0 * scale;
+            let current = node
+                .props
+                .get("currentIndex")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
             let mut x = rect.left();
             let pages: Vec<&UiNode> = node.children.iter().filter(|c| !c.is_layout).collect();
             for (index, page) in pages.iter().enumerate() {
@@ -1065,16 +1399,16 @@ fn draw_node(
                 let tab = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(tab_w, tab_height));
                 painter.rect_filled(
                     tab,
-                    CornerRadius::same(3),
-                    if index == 0 { FORM_FIELD } else { FORM_BG },
+                    radius,
+                    if index == current { field_bg } else { FORM_BG },
                 );
-                painter.rect_stroke(tab, CornerRadius::same(3), line, StrokeKind::Inside);
+                painter.rect_stroke(tab, radius, stroke, StrokeKind::Inside);
                 painter.text(
                     tab.center(),
                     Align2::CENTER_CENTER,
                     label,
                     small.clone(),
-                    FORM_TEXT,
+                    fg,
                 );
                 x += tab_w + 2.0 * scale;
             }
@@ -1082,16 +1416,16 @@ fn draw_node(
                 Pos2::new(rect.left(), rect.top() + tab_height),
                 rect.max,
             );
-            painter.rect_filled(content, CornerRadius::same(3), FORM_FIELD);
-            painter.rect_stroke(content, CornerRadius::same(3), line, StrokeKind::Inside);
-            if let Some(page) = pages.first() {
-                draw_children(&painter, page, content.shrink(6.0 * scale), scale, selected, hits);
+            painter.rect_filled(content, radius, field_bg);
+            painter.rect_stroke(content, radius, stroke, StrokeKind::Inside);
+            if let Some(page) = pages.get(current).or_else(|| pages.first()) {
+                draw_children(&painter, page, content.shrink(6.0 * scale), scale, selected, hits, &style, &own_sheets);
             }
         }
         _ => {
             if node.children.is_empty() {
                 if !node.class.is_empty() {
-                    painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, FORM_MUTED), StrokeKind::Inside);
+                    painter.rect_stroke(rect, radius, Stroke::new(1.0, FORM_MUTED), StrokeKind::Inside);
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -1101,7 +1435,7 @@ fn draw_node(
                     );
                 }
             } else {
-                draw_children(&painter, node, rect.shrink(4.0 * scale), scale, selected, hits);
+                draw_children(&painter, node, rect.shrink(4.0 * scale), scale, selected, hits, &style, &own_sheets);
             }
         }
     }
@@ -1459,5 +1793,37 @@ mod tests {
         let out = designer.serialize();
         assert!(out.contains("pushButton1"));
         assert_ne!(new_path, path);
+    }
+
+    #[test]
+    fn css_solid_color_border_and_font() {
+        let mut style = Style::default();
+        apply_css_declarations(
+            &mut style,
+            "background-color: gold; color: #112233; border: 2px solid beige; border-radius: 10px; font-weight: bold;"
+                .to_owned(),
+        );
+        assert_eq!(style.bg, Some(Color32::from_rgb(255, 215, 0)));
+        assert_eq!(style.fg, Some(Color32::from_rgb(0x11, 0x22, 0x33)));
+        assert_eq!(style.border, Some((Color32::from_rgb(245, 245, 220), 2.0)));
+        assert_eq!(style.radius, Some(10.0));
+        assert!(style.bold);
+    }
+
+    #[test]
+    fn selector_matches_name_and_class() {
+        assert!(selector_matches(
+            "QPushButton#connectButton",
+            "QPushButton",
+            "connectButton"
+        ));
+        assert!(selector_matches("#connectButton", "QPushButton", "connectButton"));
+        assert!(selector_matches("QPushButton", "QPushButton", "other"));
+        assert!(selector_matches("QWidget", "QPushButton", "other"));
+        assert!(!selector_matches(
+            "QPushButton#connectButton",
+            "QPushButton",
+            "other"
+        ));
     }
 }
