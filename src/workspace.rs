@@ -42,37 +42,67 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
 
 fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     let index = app.active_doc;
-    let Some(doc) = app.documents.get_mut(index) else {
-        empty_state(ui, "Нет открытых файлов");
-        return;
-    };
+    let show_preview = app.preview_visible;
     let area = ui.available_rect_before_wrap();
-    let left = Rect::from_min_size(
-        area.min,
-        Vec2::new((area.width() * 0.55).max(320.0), area.height()),
-    );
+    let left = if show_preview {
+        Rect::from_min_size(
+            area.min,
+            Vec2::new((area.width() * 0.55).max(320.0), area.height()),
+        )
+    } else {
+        area
+    };
     let right = Rect::from_min_size(
         Pos2::new(left.right() + 1.0, area.top()),
-        Vec2::new((area.right() - left.right() - 1.0).max(160.0), area.height()),
+        Vec2::new(
+            (area.right() - left.right() - 1.0).max(160.0),
+            area.height(),
+        ),
     );
-    ui.painter().line_segment(
-        [left.right_top(), left.right_bottom()],
-        Stroke::new(1.0, LINE),
-    );
-    let lang = doc.kind.lang();
-    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
-        if changed {
-            doc.dirty = true;
-        }
-    });
-    ui.scope_builder(UiBuilder::new().max_rect(right), qml_preview);
+    if show_preview {
+        ui.painter().line_segment(
+            [left.right_top(), left.right_bottom()],
+            Stroke::new(1.0, LINE),
+        );
+    }
+    {
+        let Some(doc) = app.documents.get_mut(index) else {
+            empty_state(ui, "Нет открытых файлов");
+            return;
+        };
+        let lang = doc.kind.lang();
+        ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+            let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line);
+            if changed {
+                doc.dirty = true;
+            }
+        });
+    }
+    if show_preview {
+        ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
+            qml_preview(ui, app);
+        });
+    }
 }
 
-fn qml_preview(ui: &mut egui::Ui) {
+fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
     let r = ui.max_rect();
     let p = ui.painter().clone();
     p.rect_filled(r, 0, BG);
+
+    let running = app.is_preview_running();
+    let active = app.documents.get(app.active_doc).map(|doc| {
+        let rel = app
+            .project
+            .as_ref()
+            .map(|project| project.relative(&doc.path))
+            .unwrap_or_else(|| doc.path.display().to_string());
+        (
+            doc.title.clone(),
+            doc.kind == FileKind::Qml || doc.kind == FileKind::Js,
+            rel,
+        )
+    });
 
     let header = Rect::from_min_size(r.min, Vec2::new(r.width(), 40.0));
     p.rect_filled(header, 0, TOP);
@@ -80,7 +110,11 @@ fn qml_preview(ui: &mut egui::Ui) {
         [header.left_bottom(), header.right_bottom()],
         Stroke::new(1.0, LINE),
     );
-    p.circle_filled(Pos2::new(r.left() + 15.0, header.center().y), 2.5, GREEN);
+    p.circle_filled(
+        Pos2::new(r.left() + 15.0, header.center().y),
+        2.5,
+        if running { GREEN } else { QUIET },
+    );
     p.text(
         Pos2::new(r.left() + 26.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -91,7 +125,7 @@ fn qml_preview(ui: &mut egui::Ui) {
     p.text(
         Pos2::new(r.right() - 12.0, header.center().y),
         Align2::RIGHT_CENTER,
-        "800 × 480    48%    макет",
+        if running { "запущен" } else { "внешнее окно" },
         mono(11.0),
         QUIET,
     );
@@ -108,156 +142,137 @@ fn qml_preview(ui: &mut egui::Ui) {
     p.text(
         Pos2::new(r.left() + 12.0, footer.center().y),
         Align2::LEFT_CENTER,
-        "Данные предпросмотра",
+        "QML-предпросмотр",
         mono(11.0),
         QUIET,
     );
     p.text(
         Pos2::new(r.right() - 12.0, footer.center().y),
         Align2::RIGHT_CENTER,
-        "Демо-приёмник",
+        "qmlpreview / qml",
         mono(11.0),
         QUIET,
     );
 
-    let canvas = Rect::from_min_max(
+    let body = Rect::from_min_max(
         Pos2::new(r.left(), header.bottom() + 1.0),
         Pos2::new(r.right(), footer.top() - 1.0),
     );
-    let cw = 384.0_f32.min((canvas.width() - 40.0).max(240.0));
-    let ch = (cw * 230.0 / 384.0).min((canvas.height() - 70.0).max(160.0));
-    let card = Rect::from_center_size(canvas.center() - Vec2::new(0.0, 8.0), Vec2::new(cw, ch));
 
-    let card_bg = Color32::from_rgb(0x10, 0x1c, 0x22);
-    let card_line = Color32::from_rgb(0x2c, 0x3a, 0x40);
-    let card_text = Color32::from_rgb(0xdf, 0xe6, 0xe6);
-    p.rect_filled(card, CornerRadius::same(8), card_bg);
-    p.rect_stroke(
-        card,
-        CornerRadius::same(8),
-        Stroke::new(1.0, card_line),
-        StrokeKind::Inside,
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(body.shrink2(Vec2::new(24.0, 20.0)))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+        |ui| {
+            ui.add_space(36.0);
+            if running {
+                ui.label(
+                    egui::RichText::new("Предпросмотр запущен")
+                        .font(golos_medium(15.0))
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Окно предпросмотра открыто отдельно")
+                        .font(golos_medium(11.0))
+                        .color(QUIET),
+                );
+                ui.add_space(16.0);
+                let stop = ui.add_sized(
+                    [200.0, 34.0],
+                    egui::Button::new(
+                        egui::RichText::new("Остановить")
+                            .font(golos_medium(12.0))
+                            .color(ERROR),
+                    )
+                    .fill(FIELD)
+                    .stroke(Stroke::new(1.0, LINE)),
+                );
+                if stop.clicked() {
+                    app.stop_preview();
+                }
+                ui.add_space(8.0);
+                let restart = ui.add_sized(
+                    [200.0, 34.0],
+                    egui::Button::new(
+                        egui::RichText::new("Перезапустить")
+                            .font(golos_medium(12.0))
+                            .color(TEXT),
+                    )
+                    .fill(FIELD)
+                    .stroke(Stroke::new(1.0, LINE)),
+                );
+                if restart.clicked() {
+                    app.start_preview_project();
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("QML-предпросмотр")
+                        .font(golos_medium(15.0))
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Откроется отдельное окно. Ошибки и qDebug — в консоли.")
+                        .font(golos_medium(11.0))
+                        .color(QUIET),
+                );
+                ui.add_space(18.0);
+                let project_btn = ui.add_sized(
+                    [240.0, 36.0],
+                    egui::Button::new(
+                        egui::RichText::new("Предпросмотр проекта")
+                            .font(golos_medium(12.0))
+                            .color(BLACK),
+                    )
+                    .fill(WHITE),
+                );
+                if project_btn.clicked() {
+                    app.start_preview_project();
+                }
+                ui.add_space(8.0);
+                let is_qml = active
+                    .as_ref()
+                    .map(|(_, is_qml, _)| *is_qml)
+                    .unwrap_or(false);
+                let file_btn = ui
+                    .add_enabled_ui(is_qml, |ui| {
+                        ui.add_sized(
+                            [240.0, 34.0],
+                            egui::Button::new(
+                                egui::RichText::new("Текущий QML-файл")
+                                    .font(golos_medium(12.0))
+                                    .color(if is_qml { TEXT } else { QUIET }),
+                            )
+                            .fill(FIELD)
+                            .stroke(Stroke::new(1.0, LINE)),
+                        )
+                    })
+                    .inner;
+                if file_btn.clicked() {
+                    app.start_preview_file();
+                }
+                if let Some((_, _, rel)) = &active {
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(shorten(rel, 46))
+                            .font(mono(11.0))
+                            .color(QUIET),
+                    );
+                }
+            }
+        },
     );
+}
 
-    let inner = card.shrink(19.0);
-    p.text(
-        inner.min,
-        Align2::LEFT_TOP,
-        "GNSS Console",
-        golos_medium(17.0),
-        card_text,
-    );
-    p.circle_filled(
-        Pos2::new(inner.right() - 34.0, inner.top() + 8.0),
-        2.5,
-        GREEN,
-    );
-    p.text(
-        Pos2::new(inner.right(), inner.top() + 8.0),
-        Align2::RIGHT_CENTER,
-        "3D FIX",
-        mono(10.0),
-        GREEN,
-    );
-    p.line_segment(
-        [
-            Pos2::new(inner.left(), inner.top() + 28.0),
-            Pos2::new(inner.right(), inner.top() + 28.0),
-        ],
-        Stroke::new(1.0, card_line),
-    );
-
-    let label = |s: &str| s.to_owned();
-    let lat = label("LAT");
-    let lon = label("LON");
-    p.text(
-        Pos2::new(inner.left(), inner.top() + 44.0),
-        Align2::LEFT_TOP,
-        lat,
-        mono(10.0),
-        QUIET,
-    );
-    p.text(
-        Pos2::new(inner.left(), inner.top() + 62.0),
-        Align2::LEFT_TOP,
-        "59.9375° N",
-        mono_medium(25.0),
-        card_text,
-    );
-    p.text(
-        Pos2::new(inner.left() + inner.width() * 0.57, inner.top() + 44.0),
-        Align2::LEFT_TOP,
-        lon,
-        mono(10.0),
-        QUIET,
-    );
-    p.text(
-        Pos2::new(inner.left() + inner.width() * 0.57, inner.top() + 62.0),
-        Align2::LEFT_TOP,
-        "30.3086° E",
-        mono_medium(25.0),
-        card_text,
-    );
-    p.line_segment(
-        [
-            Pos2::new(inner.left(), inner.top() + 104.0),
-            Pos2::new(inner.right(), inner.top() + 104.0),
-        ],
-        Stroke::new(1.0, card_line),
-    );
-
-    let tele = inner.top() + 120.0;
-    p.text(
-        Pos2::new(inner.left(), tele),
-        Align2::LEFT_TOP,
-        "SATELLITES",
-        mono(10.0),
-        QUIET,
-    );
-    p.text(
-        Pos2::new(inner.left(), tele + 16.0),
-        Align2::LEFT_TOP,
-        "18 / 27",
-        mono_medium(17.0),
-        card_text,
-    );
-    let hx = inner.left() + inner.width() * 0.47;
-    p.text(
-        Pos2::new(hx, tele),
-        Align2::LEFT_TOP,
-        "HDOP",
-        mono(10.0),
-        QUIET,
-    );
-    p.text(
-        Pos2::new(hx, tele + 16.0),
-        Align2::LEFT_TOP,
-        "0.8",
-        mono_medium(17.0),
-        card_text,
-    );
-    p.text(
-        Pos2::new(inner.right(), tele),
-        Align2::RIGHT_TOP,
-        "UPDATE",
-        mono(10.0),
-        QUIET,
-    );
-    p.text(
-        Pos2::new(inner.right(), tele + 16.0),
-        Align2::RIGHT_TOP,
-        "1 Hz",
-        mono_medium(17.0),
-        card_text,
-    );
-
-    p.text(
-        Pos2::new(card.center().x, card.bottom() + 18.0),
-        Align2::CENTER_CENTER,
-        "root   ApplicationWindow",
-        mono(11.0),
-        QUIET,
-    );
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn widgets_body(ui: &mut egui::Ui, app: &mut FrameApp) {

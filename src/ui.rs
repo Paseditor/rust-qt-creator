@@ -878,13 +878,48 @@ pub fn breadcrumb(app: &mut FrameApp, ui: &mut egui::Ui) {
         mono_medium(12.0),
         SUB,
     );
-    p.text(
-        Pos2::new(bar.right() - 16.0, cy),
-        Align2::RIGHT_CENTER,
-        app.mode.short_label(),
-        mono(11.0),
-        QUIET,
-    );
+    if app.mode == Mode::Qml {
+        let label = if app.preview_visible {
+            "Скрыть предпросмотр"
+        } else {
+            "Показать предпросмотр"
+        };
+        let label_w = label.chars().count() as f32 * 7.0;
+        let bx = bar.right() - 16.0 - label_w - 26.0;
+        let btn = Rect::from_min_size(
+            Pos2::new(bx - 6.0, cy - 16.0),
+            Vec2::new(label_w + 38.0, 32.0),
+        );
+        let resp = ui.interact(btn, ui.scope_id().with("preview-toggle"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        svg(
+            ui,
+            Pos2::new(bx + 7.0, cy),
+            egui::vec2(16.0, 16.0),
+            "layout.svg",
+            include_bytes!("../assets/icons/layout.svg"),
+        );
+        p.text(
+            Pos2::new(bx + 24.0, cy),
+            Align2::LEFT_CENTER,
+            label,
+            golos_medium(12.0),
+            if resp.hovered() { TEXT } else { SUB },
+        );
+        if resp.clicked() {
+            app.preview_visible = !app.preview_visible;
+        }
+    } else {
+        p.text(
+            Pos2::new(bar.right() - 16.0, cy),
+            Align2::RIGHT_CENTER,
+            app.mode.short_label(),
+            mono(11.0),
+            QUIET,
+        );
+    }
 }
 
 pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {

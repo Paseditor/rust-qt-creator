@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::build::BuildJob;
+use crate::build::{BuildJob, PreviewJob};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
@@ -83,6 +83,8 @@ pub struct FrameApp {
     pub build_state: BuildState,
     pub build_job: Option<BuildJob>,
     pub run_child: Option<Child>,
+    pub preview: Option<PreviewJob>,
+    pub preview_visible: bool,
     pub start_error: Option<String>,
 }
 
@@ -117,6 +119,8 @@ impl FrameApp {
             build_state: BuildState::Idle,
             build_job: None,
             run_child: None,
+            preview: None,
+            preview_visible: true,
             start_error: None,
         };
 
@@ -142,6 +146,7 @@ impl FrameApp {
 
     pub fn open_project(&mut self, root: PathBuf) {
         self.stop_run();
+        self.stop_preview();
         self.build_job = None;
         match Project::open(root.clone()) {
             Ok(mut project) => {
@@ -351,6 +356,8 @@ impl FrameApp {
             self.message("Сборка уже идёт.".to_owned());
             return;
         }
+        self.stop_preview();
+        self.stop_run();
         let Some(project) = &self.project else {
             return;
         };
@@ -405,6 +412,7 @@ impl FrameApp {
             self.message("Программа уже запущена.".to_owned());
             return;
         }
+        self.stop_preview();
         let Some(project) = &self.project else {
             return;
         };
@@ -449,6 +457,126 @@ impl FrameApp {
 
     pub fn is_running(&self) -> bool {
         self.run_child.is_some()
+    }
+
+    pub fn is_preview_running(&self) -> bool {
+        self.preview
+            .as_ref()
+            .map(|preview| preview.is_running())
+            .unwrap_or(false)
+    }
+
+    pub fn stop_preview(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            preview.stop();
+            if self.screen == Screen::Project {
+                self.console.push("Предпросмотр остановлен.".to_owned());
+                self.console_visible = true;
+            }
+        }
+    }
+
+    pub fn start_preview_project(&mut self) {
+        self.stop_run();
+        self.stop_preview();
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(kit) = &self.settings.kit else {
+            self.message("Не выбран комплект Qt.".to_owned());
+            return;
+        };
+        let target = project
+            .run_target
+            .clone()
+            .or_else(|| project::detect_run_target(&project.build_dir, &project.target_name()));
+        let Some(target) = target else {
+            self.message("Сначала соберите проект: exe не найден.".to_owned());
+            return;
+        };
+        let preview_exe = kit.qt_bin.join("qmlpreview.exe");
+        if !preview_exe.is_file() {
+            self.message(format!("Не найден qmlpreview: {}", preview_exe.display()));
+            return;
+        }
+        let path_env = env_with(&kit.qt_bin, &kit.make_bin);
+        let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        let display = project.relative(&target);
+        let mut cmd = Command::new(&preview_exe);
+        cmd.arg(&target)
+            .current_dir(dir)
+            .env("PATH", path_env);
+        match PreviewJob::start(cmd) {
+            Ok(job) => {
+                self.preview = Some(job);
+                self.console.clear();
+                self.console
+                    .push(format!("Предпросмотр проекта: {display}"));
+                self.console_visible = true;
+                self.mode = Mode::Qml;
+            }
+            Err(err) => self.message(format!("Не удалось запустить предпросмотр: {err}")),
+        }
+    }
+
+    pub fn start_preview_file(&mut self) {
+        self.stop_run();
+        self.stop_preview();
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(kit) = &self.settings.kit else {
+            self.message("Не выбран комплект Qt.".to_owned());
+            return;
+        };
+        let Some(doc) = self.documents.get(self.active_doc) else {
+            self.message("Нет активного файла для предпросмотра.".to_owned());
+            return;
+        };
+        if doc.kind != FileKind::Qml && doc.kind != FileKind::Js {
+            self.message("Активный файл не QML/JS. Откройте QML-файл.".to_owned());
+            return;
+        }
+        let qml_exe = kit.qt_bin.join("qml.exe");
+        if !qml_exe.is_file() {
+            self.message(format!("Не найден qml: {}", qml_exe.display()));
+            return;
+        }
+        let path = doc.path.clone();
+        let display = project.relative(&path);
+        let forms = project.root.join("Forms");
+        let path_env = env_with(&kit.qt_bin, &kit.make_bin);
+        let mut cmd = Command::new(&qml_exe);
+        cmd.arg("-I").arg(&project.root);
+        if forms.is_dir() {
+            cmd.arg("-I").arg(&forms);
+        }
+        cmd.arg(&path)
+            .current_dir(&project.root)
+            .env("PATH", path_env);
+        match PreviewJob::start(cmd) {
+            Ok(job) => {
+                self.preview = Some(job);
+                self.console.clear();
+                self.console.push(format!("Предпросмотр файла: {display}"));
+                self.console_visible = true;
+            }
+            Err(err) => self.message(format!("Не удалось запустить qml: {err}")),
+        }
+    }
+
+    fn drain_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let lines = preview.lines();
+        let running = preview.is_running();
+        if !lines.is_empty() {
+            self.console = lines;
+        }
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 
     pub fn open_settings(&mut self) {
@@ -620,9 +748,22 @@ fn first_file(project: &Project, mode: Mode) -> Option<PathBuf> {
     out
 }
 
+impl Drop for FrameApp {
+    fn drop(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            preview.stop();
+        }
+        if let Some(mut child) = self.run_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl eframe::App for FrameApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_build(ui.ctx());
+        self.drain_preview(ui.ctx());
         self.check_run(ui.ctx());
 
         let ctrl = ui.input(|i| i.modifiers.ctrl);
