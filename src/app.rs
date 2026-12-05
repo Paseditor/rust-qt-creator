@@ -34,6 +34,23 @@ pub enum DesignerView {
     Xml,
 }
 
+#[derive(Clone)]
+pub enum DesignerGesture {
+    Move {
+        path: Vec<usize>,
+        start: egui::Pos2,
+        geometry: (i32, i32, i32, i32),
+        scale: f32,
+    },
+    Resize {
+        path: Vec<usize>,
+        handle: usize,
+        start: egui::Pos2,
+        geometry: (i32, i32, i32, i32),
+        scale: f32,
+    },
+}
+
 impl BuildState {
     pub fn label(self) -> &'static str {
         match self {
@@ -107,6 +124,8 @@ pub struct FrameApp {
     pub designer_pan: egui::Vec2,
     pub designer_snap: bool,
     pub designer_preview: bool,
+    pub designer_gesture: Option<DesignerGesture>,
+    pub designer_gesture_geom: Option<(i32, i32, i32, i32)>,
     pub start_error: Option<String>,
 }
 
@@ -167,6 +186,8 @@ impl FrameApp {
             designer_pan: egui::Vec2::ZERO,
             designer_snap: true,
             designer_preview: false,
+            designer_gesture: None,
+            designer_gesture_geom: None,
             start_error: None,
         };
 
@@ -420,7 +441,23 @@ impl FrameApp {
         }
     }
 
+    pub fn designer_set_geometry(
+        &mut self,
+        path: Vec<usize>,
+        geometry: (i32, i32, i32, i32),
+    ) {
+        let value = format!(
+            "{},{},{},{}",
+            geometry.0, geometry.1, geometry.2, geometry.3
+        );
+        self.with_designer_edit(|designer| {
+            designer::set_property(&mut designer.root, &path, "geometry", &value)
+        });
+    }
+
     pub fn designer_toggle_view(&mut self) {
+        self.designer_gesture = None;
+        self.designer_gesture_geom = None;
         self.designer_view = match self.designer_view {
             DesignerView::Designer => DesignerView::Xml,
             DesignerView::Xml => DesignerView::Designer,

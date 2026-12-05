@@ -10,6 +10,10 @@ param(
     [int]$Click2X = -1,
     [int]$Click2Y = -1,
     [int]$Wait2Ms = 900,
+    [int]$DragX1 = -1,
+    [int]$DragY1 = -1,
+    [int]$DragX2 = -1,
+    [int]$DragY2 = -1,
     [string]$Type = ""
 )
 
@@ -91,6 +95,26 @@ if ($Type -ne "") {
     Add-Type -AssemblyName System.Windows.Forms
     [System.Windows.Forms.SendKeys]::SendWait($Type)
     Start-Sleep -Milliseconds 700
+}
+
+if ($DragX1 -ge 0 -and $DragY1 -ge 0 -and $DragX2 -ge 0 -and $DragY2 -ge 0) {
+    $a = New-Object WinShot+POINT
+    $a.X = $DragX1; $a.Y = $DragY1
+    [WinShot]::ClientToScreen($h, [ref]$a) | Out-Null
+    $b = New-Object WinShot+POINT
+    $b.X = $DragX2; $b.Y = $DragY2
+    [WinShot]::ClientToScreen($h, [ref]$b) | Out-Null
+    [WinShot]::SetCursorPos($a.X, $a.Y) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    for ($i = 1; $i -le 12; $i++) {
+        $x = [int]($a.X + ($b.X - $a.X) * $i / 12)
+        $y = [int]($a.Y + ($b.Y - $a.Y) * $i / 12)
+        [WinShot]::SetCursorPos($x, $y) | Out-Null
+        Start-Sleep -Milliseconds 30
+    }
+    [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 800
 }
 
 $cr = New-Object WinShot+RECT

@@ -3,7 +3,7 @@ use eframe::egui::{
     Vec2,
 };
 
-use crate::app::{DesignerView, FrameApp};
+use crate::app::{DesignerGesture, DesignerView, FrameApp};
 use crate::designer;
 use crate::editor;
 use crate::model::{FileKind, Mode};
@@ -636,7 +636,7 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     );
     let zoom = app.designer_zoom;
     let pan = app.designer_pan;
-    let hits = {
+    let output = {
         let Some(designer) = &app.designer else {
             return;
         };
@@ -645,6 +645,7 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         })
         .inner
     };
+    let hits = output.hits;
     if !preview {
         let over = ui
             .ctx()
@@ -671,6 +672,168 @@ fn widgets_designer_view(app: &mut FrameApp, ui: &mut egui::Ui) {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if let Some(hit) = hits.iter().rev().find(|hit| hit.rect.contains(pos)) {
                     app.designer_select(hit.path.clone());
+                }
+            }
+        }
+
+        let selected = app.designer.as_ref().and_then(|designer| designer.selected()).map(
+            |node| {
+                (
+                    node.path.clone(),
+                    node.geometry,
+                    !node.layout_managed,
+                    node.children.is_empty(),
+                )
+            },
+        );
+        if let Some((path, Some(geometry), true, is_leaf)) = selected {
+            if let Some(hit) = hits.iter().find(|hit| hit.path == path) {
+                let rect = hit.rect;
+                let positions = [
+                    rect.left_top(),
+                    Pos2::new(rect.center().x, rect.top()),
+                    rect.right_top(),
+                    Pos2::new(rect.right(), rect.center().y),
+                    rect.right_bottom(),
+                    Pos2::new(rect.center().x, rect.bottom()),
+                    rect.left_bottom(),
+                    Pos2::new(rect.left(), rect.center().y),
+                ];
+                for (index, position) in positions.iter().enumerate() {
+                    let handle = Rect::from_center_size(*position, Vec2::splat(7.0));
+                    ui.painter()
+                        .rect_filled(handle, CornerRadius::same(1), WHITE);
+                    ui.painter().rect_stroke(
+                        handle,
+                        CornerRadius::same(1),
+                        Stroke::new(1.0, AMBER),
+                        StrokeKind::Inside,
+                    );
+                    let resp = ui.interact(
+                        handle,
+                        ui.scope_id().with(("designer-resize", index)),
+                        Sense::drag(),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(resize_cursor(index));
+                    }
+                    if resp.drag_started() {
+                        app.designer_gesture = Some(DesignerGesture::Resize {
+                            path: path.clone(),
+                            handle: index,
+                            start: resp.interact_pointer_pos().unwrap_or(*position),
+                            geometry,
+                            scale: output.scale,
+                        });
+                        app.designer_gesture_geom = Some(geometry);
+                    }
+                }
+                if is_leaf && path.len() > 1 {
+                    let resp = ui.interact(
+                        rect,
+                        ui.scope_id().with("designer-move"),
+                        Sense::drag(),
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    }
+                    if resp.drag_started() {
+                        app.designer_gesture = Some(DesignerGesture::Move {
+                            path: path.clone(),
+                            start: resp.interact_pointer_pos().unwrap_or(rect.center()),
+                            geometry,
+                            scale: output.scale,
+                        });
+                        app.designer_gesture_geom = Some(geometry);
+                    }
+                }
+            }
+        }
+
+        if let Some(gesture) = app.designer_gesture.clone() {
+            let (path, start, geometry, gesture_scale, is_move, handle) = match &gesture {
+                DesignerGesture::Move {
+                    path,
+                    start,
+                    geometry,
+                    scale,
+                } => (path.clone(), *start, *geometry, *scale, true, 0),
+                DesignerGesture::Resize {
+                    path,
+                    start,
+                    geometry,
+                    scale,
+                    handle,
+                } => (path.clone(), *start, *geometry, *scale, false, *handle),
+            };
+            if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+                let dx = ((pointer.x - start.x) / gesture_scale).round() as i32;
+                let dy = ((pointer.y - start.y) / gesture_scale).round() as i32;
+                let mut x = geometry.0;
+                let mut y = geometry.1;
+                let mut width = geometry.2;
+                let mut height = geometry.3;
+                if is_move {
+                    x += dx;
+                    y += dy;
+                } else {
+                    match handle {
+                        0 => {
+                            x += dx;
+                            y += dy;
+                            width -= dx;
+                            height -= dy;
+                        }
+                        1 => {
+                            y += dy;
+                            height -= dy;
+                        }
+                        2 => {
+                            width += dx;
+                            y += dy;
+                            height -= dy;
+                        }
+                        3 => width += dx,
+                        4 => {
+                            width += dx;
+                            height += dy;
+                        }
+                        5 => height += dy,
+                        6 => {
+                            x += dx;
+                            width -= dx;
+                            height += dy;
+                        }
+                        7 => {
+                            x += dx;
+                            width -= dx;
+                        }
+                        _ => {}
+                    }
+                }
+                let geometry = snap_geometry((x, y, width.max(8), height.max(8)), app.designer_snap);
+                app.designer_gesture_geom = Some(geometry);
+                let ghost = Rect::from_min_size(
+                    Pos2::new(
+                        output.origin.x + geometry.0 as f32 * output.scale,
+                        output.origin.y + geometry.1 as f32 * output.scale,
+                    ),
+                    Vec2::new(
+                        geometry.2 as f32 * output.scale,
+                        geometry.3 as f32 * output.scale,
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    ghost,
+                    CornerRadius::same(2),
+                    Stroke::new(2.0, AMBER),
+                    StrokeKind::Outside,
+                );
+            }
+            if !ui.input(|i| i.pointer.any_down()) {
+                if let Some(geometry) = app.designer_gesture_geom.take() {
+                    app.designer_gesture = None;
+                    app.designer_set_geometry(path, geometry);
                 }
             }
         }
@@ -958,4 +1121,29 @@ fn draw_inspector(ui: &mut egui::Ui, app: &mut FrameApp) {
                 );
             });
     });
+}
+
+fn resize_cursor(handle: usize) -> CursorIcon {
+    match handle {
+        0 | 4 => CursorIcon::ResizeNwSe,
+        2 | 6 => CursorIcon::ResizeNeSw,
+        1 | 5 => CursorIcon::ResizeVertical,
+        _ => CursorIcon::ResizeHorizontal,
+    }
+}
+
+fn snap_geometry(
+    geometry: (i32, i32, i32, i32),
+    snap: bool,
+) -> (i32, i32, i32, i32) {
+    if !snap {
+        return geometry;
+    }
+    let round = |value: i32| ((value as f32 / 8.0).round() as i32) * 8;
+    (
+        round(geometry.0),
+        round(geometry.1),
+        round(geometry.2).max(8),
+        round(geometry.3).max(8),
+    )
 }

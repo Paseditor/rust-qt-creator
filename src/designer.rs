@@ -101,6 +101,7 @@ pub struct UiNode {
     pub children: Vec<UiNode>,
     pub grid_pos: Option<(i32, i32)>,
     pub is_layout: bool,
+    pub layout_managed: bool,
 }
 
 impl UiNode {
@@ -141,7 +142,7 @@ impl UiDesigner {
                     .map(|element| (index, element))
             })
             .ok_or_else(|| "В .ui нет корневого <widget>".to_owned())?;
-        let form = parse_widget(widget, vec![index], None);
+        let form = parse_widget(widget, vec![index], None, false);
         Ok(Self {
             path,
             root,
@@ -181,7 +182,12 @@ fn child_text(element: &Element) -> String {
     text.trim().to_owned()
 }
 
-fn parse_widget(element: &Element, path: Vec<usize>, grid: Option<(i32, i32)>) -> UiNode {
+fn parse_widget(
+    element: &Element,
+    path: Vec<usize>,
+    grid: Option<(i32, i32)>,
+    layout_managed: bool,
+) -> UiNode {
     let class = element
         .attributes
         .get("class")
@@ -268,7 +274,7 @@ fn parse_widget(element: &Element, path: Vec<usize>, grid: Option<(i32, i32)>) -
             if child.name == "widget" {
                 let mut path_to_child = path.clone();
                 path_to_child.push(index);
-                children.push(parse_widget(child, path_to_child, None));
+                children.push(parse_widget(child, path_to_child, None, false));
             }
         }
     }
@@ -285,6 +291,7 @@ fn parse_widget(element: &Element, path: Vec<usize>, grid: Option<(i32, i32)>) -
         children,
         grid_pos: grid,
         is_layout: false,
+        layout_managed,
     }
 }
 
@@ -321,7 +328,7 @@ fn parse_layout(element: &Element, path: Vec<usize>) -> UiNode {
             path_to_child.push(item_index);
             path_to_child.push(child_index);
             match child.name.as_str() {
-                "widget" => children.push(parse_widget(child, path_to_child, grid)),
+                "widget" => children.push(parse_widget(child, path_to_child, grid, true)),
                 "layout" => children.push(parse_layout(child, path_to_child)),
                 _ => {}
             }
@@ -339,6 +346,7 @@ fn parse_layout(element: &Element, path: Vec<usize>) -> UiNode {
         children,
         grid_pos: None,
         is_layout: true,
+        layout_managed: true,
     }
 }
 
@@ -782,6 +790,12 @@ pub struct Hit {
     pub path: Vec<usize>,
 }
 
+pub struct RenderOutput {
+    pub hits: Vec<Hit>,
+    pub origin: Pos2,
+    pub scale: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Style {
     bg: Option<Color32>,
@@ -1067,7 +1081,7 @@ pub fn render(
     zoom: f32,
     pan: Vec2,
     preview: bool,
-) -> Vec<Hit> {
+) -> RenderOutput {
     let canvas = ui.available_rect_before_wrap();
     let painter = ui.painter().clone();
     painter.rect_filled(canvas, 0, theme::BG);
@@ -1167,6 +1181,10 @@ pub fn render(
     };
 
     let mut hits = Vec::new();
+    hits.push(Hit {
+        rect: form_rect,
+        path: form.path.clone(),
+    });
     let inner = content.shrink(9.0 * scale);
     draw_children(
         &painter,
@@ -1178,7 +1196,11 @@ pub fn render(
         &form_style,
         &root_sheets,
     );
-    hits
+    RenderOutput {
+        hits,
+        origin,
+        scale,
+    }
 }
 
 fn draw_children(
@@ -1833,5 +1855,18 @@ mod tests {
             "QPushButton",
             "other"
         ));
+    }
+
+    #[test]
+    fn layout_widgets_are_managed() {
+        let designer =
+            UiDesigner::parse(PathBuf::from("test.ui"), SAMPLE.to_owned()).unwrap();
+        let path = widget_paths(&designer)
+            .into_iter()
+            .find(|(_, name, _, _)| name == "connectButton")
+            .map(|(path, _, _, _)| path)
+            .unwrap();
+        assert!(designer.form.find(&path).unwrap().layout_managed);
+        assert!(!designer.form.layout_managed);
     }
 }
