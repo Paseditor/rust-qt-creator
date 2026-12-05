@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -10,6 +10,7 @@ use crate::build::{BuildJob, PreviewJob};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
+use crate::win32;
 use crate::{ui, workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,7 +86,22 @@ pub struct FrameApp {
     pub run_child: Option<Child>,
     pub preview: Option<PreviewJob>,
     pub preview_visible: bool,
+    pub preview_expanded: bool,
+    pub preview_rect: Option<egui::Rect>,
+    preview_embed: Option<PreviewEmbed>,
+    preview_target: Option<String>,
+    pending_embed: Option<PendingEmbed>,
     pub start_error: Option<String>,
+}
+
+struct PreviewEmbed {
+    container: isize,
+    app: isize,
+}
+
+struct PendingEmbed {
+    target: String,
+    deadline: Instant,
 }
 
 impl FrameApp {
@@ -121,6 +137,11 @@ impl FrameApp {
             run_child: None,
             preview: None,
             preview_visible: true,
+            preview_expanded: false,
+            preview_rect: None,
+            preview_embed: None,
+            preview_target: None,
+            pending_embed: None,
             start_error: None,
         };
 
@@ -466,7 +487,21 @@ impl FrameApp {
             .unwrap_or(false)
     }
 
+    pub fn has_preview_embed(&self) -> bool {
+        self.preview_embed.is_some()
+    }
+
     pub fn stop_preview(&mut self) {
+        let had_embed = self.preview_embed.is_some();
+        self.cleanup_embed();
+        if !had_embed {
+            if let Some(target) = self.preview_target.take() {
+                win32::kill_image(&target);
+            }
+        } else {
+            self.preview_target = None;
+        }
+        self.preview_expanded = false;
         if let Some(preview) = self.preview.take() {
             preview.stop();
             if self.screen == Screen::Project {
@@ -474,6 +509,21 @@ impl FrameApp {
                 self.console_visible = true;
             }
         }
+    }
+
+    fn cleanup_embed(&mut self) {
+        if let Some(embed) = self.preview_embed.take() {
+            if let Some(pid) = win32::window_pid(embed.app) {
+                win32::kill_pid(pid);
+            }
+            if win32::is_window(embed.app) {
+                win32::detach(embed.app);
+            }
+            if win32::is_window(embed.container) {
+                win32::destroy(embed.container);
+            }
+        }
+        self.pending_embed = None;
     }
 
     pub fn start_preview_project(&mut self) {
@@ -499,6 +549,10 @@ impl FrameApp {
             self.message(format!("Не найден qmlpreview: {}", preview_exe.display()));
             return;
         }
+        let target_name = target
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let path_env = env_with(&kit.qt_bin, &kit.make_bin);
         let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
         let display = project.relative(&target);
@@ -509,10 +563,17 @@ impl FrameApp {
         match PreviewJob::start(cmd) {
             Ok(job) => {
                 self.preview = Some(job);
+                self.preview_expanded = true;
+                self.preview_rect = None;
+                self.preview_target = Some(target_name.clone());
+                self.pending_embed = Some(PendingEmbed {
+                    target: target_name,
+                    deadline: Instant::now() + Duration::from_secs(12),
+                });
                 self.console.clear();
                 self.console
                     .push(format!("Предпросмотр проекта: {display}"));
-                self.console_visible = true;
+                self.console_visible = false;
                 self.mode = Mode::Qml;
             }
             Err(err) => self.message(format!("Не удалось запустить предпросмотр: {err}")),
@@ -557,9 +618,16 @@ impl FrameApp {
         match PreviewJob::start(cmd) {
             Ok(job) => {
                 self.preview = Some(job);
+                self.preview_expanded = true;
+                self.preview_rect = None;
+                self.preview_target = Some("qml.exe".to_owned());
+                self.pending_embed = Some(PendingEmbed {
+                    target: "qml.exe".to_owned(),
+                    deadline: Instant::now() + Duration::from_secs(12),
+                });
                 self.console.clear();
                 self.console.push(format!("Предпросмотр файла: {display}"));
-                self.console_visible = true;
+                self.console_visible = false;
             }
             Err(err) => self.message(format!("Не удалось запустить qml: {err}")),
         }
@@ -575,6 +643,77 @@ impl FrameApp {
             self.console = lines;
         }
         if running {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            self.cleanup_embed();
+            if let Some(target) = self.preview_target.take() {
+                win32::kill_image(&target);
+            }
+            self.preview_expanded = false;
+            self.preview = None;
+        }
+    }
+
+    fn sync_preview_embed(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        let Some(frame_hwnd) = win32::frame_hwnd(frame) else {
+            return;
+        };
+        if !self.is_preview_running() {
+            self.cleanup_embed();
+            return;
+        }
+
+        if let Some(embed) = &self.preview_embed {
+            if !win32::is_window(embed.app) || !win32::is_window(embed.container) {
+                self.cleanup_embed();
+                return;
+            }
+            let visible = self.preview_expanded && self.mode == Mode::Qml;
+            if visible {
+                if let Some(rect) = self.preview_rect {
+                    let ppp = ctx.pixels_per_point();
+                    let x = (rect.left() * ppp).round() as i32;
+                    let y = (rect.top() * ppp).round() as i32;
+                    let w = (rect.width() * ppp).round() as i32;
+                    let h = (rect.height() * ppp).round() as i32;
+                    win32::set_rect(embed.container, x, y, w, h, true);
+                }
+            } else {
+                win32::show(embed.container, false);
+            }
+            return;
+        }
+
+        let (target, deadline) = match &self.pending_embed {
+            Some(pending) => (pending.target.clone(), pending.deadline),
+            None => return,
+        };
+        if Instant::now() > deadline {
+            self.console.push(
+                "Не удалось встроить окно предпросмотра; оно открыто отдельно.".to_owned(),
+            );
+            self.console_visible = true;
+            self.preview_expanded = false;
+            self.pending_embed = None;
+            return;
+        }
+        let Some(rect) = self.preview_rect else {
+            return;
+        };
+        if let Some(app) = win32::find_window(&target) {
+            let ppp = ctx.pixels_per_point();
+            let x = (rect.left() * ppp).round() as i32;
+            let y = (rect.top() * ppp).round() as i32;
+            let w = (rect.width() * ppp).round().max(1.0) as i32;
+            let h = (rect.height() * ppp).round().max(1.0) as i32;
+            if let Some(container) = win32::create_container(frame_hwnd, x, y, w, h) {
+                win32::embed(app, container, w, h);
+                self.preview_embed = Some(PreviewEmbed { container, app });
+                self.pending_embed = None;
+                self.console
+                    .push("Окно предпросмотра встроено в панель.".to_owned());
+            }
+        } else {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
@@ -750,6 +889,10 @@ fn first_file(project: &Project, mode: Mode) -> Option<PathBuf> {
 
 impl Drop for FrameApp {
     fn drop(&mut self) {
+        self.cleanup_embed();
+        if let Some(target) = self.preview_target.take() {
+            win32::kill_image(&target);
+        }
         if let Some(preview) = self.preview.take() {
             preview.stop();
         }
@@ -761,7 +904,7 @@ impl Drop for FrameApp {
 }
 
 impl eframe::App for FrameApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.drain_build(ui.ctx());
         self.drain_preview(ui.ctx());
         self.check_run(ui.ctx());
@@ -793,6 +936,8 @@ impl eframe::App for FrameApp {
                     .show(ui, |ui| ui::start_screen(self, ui));
             }
             Screen::Project => {
+                let preview_full =
+                    self.preview_expanded && self.mode == Mode::Qml && self.is_preview_running();
                 egui::Panel::bottom("status")
                     .default_size(30.0)
                     .min_size(30.0)
@@ -805,7 +950,7 @@ impl eframe::App for FrameApp {
                     )
                     .show(ui, |ui| ui::status_bar(self, ui));
 
-                if self.console_visible {
+                if self.console_visible && !preview_full {
                     egui::Panel::bottom("console")
                         .default_size(170.0)
                         .min_size(90.0)
@@ -835,12 +980,16 @@ impl eframe::App for FrameApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(crate::theme::BG))
                     .show(ui, |ui| {
-                        ui::tabs(self, ui);
-                        ui::breadcrumb(self, ui);
+                        if !preview_full {
+                            ui::tabs(self, ui);
+                            ui::breadcrumb(self, ui);
+                        }
                         workspace::show(self, ui);
                     });
             }
         }
+
+        self.sync_preview_embed(frame, ui.ctx());
 
         if self.settings_open {
             ui::settings_window(self, ui.ctx());

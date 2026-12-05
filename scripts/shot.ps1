@@ -7,6 +7,9 @@ param(
     [int]$ClickX = -1,
     [int]$ClickY = -1,
     [int]$WaitMs = 900,
+    [int]$Click2X = -1,
+    [int]$Click2Y = -1,
+    [int]$Wait2Ms = 900,
     [string]$Type = ""
 )
 
@@ -72,6 +75,16 @@ if ($ClickX -ge 0 -and $ClickY -ge 0) {
     [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds $WaitMs
+}
+
+if ($Click2X -ge 0 -and $Click2Y -ge 0) {
+    $cp2 = New-Object WinShot+POINT
+    $cp2.X = $Click2X; $cp2.Y = $Click2Y
+    [WinShot]::ClientToScreen($h, [ref]$cp2) | Out-Null
+    [WinShot]::SetCursorPos($cp2.X, $cp2.Y) | Out-Null
+    [WinShot]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [WinShot]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds $Wait2Ms
 }
 
 if ($Type -ne "") {

@@ -1,5 +1,6 @@
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, UiBuilder, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind,
+    UiBuilder, Vec2,
 };
 
 use crate::app::FrameApp;
@@ -41,6 +42,10 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
 }
 
 fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
+    if app.preview_expanded {
+        qml_preview(ui, app);
+        return;
+    }
     let index = app.active_doc;
     let show_preview = app.preview_visible;
     let area = ui.available_rect_before_wrap();
@@ -91,6 +96,8 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
     p.rect_filled(r, 0, BG);
 
     let running = app.is_preview_running();
+    let expanded = app.preview_expanded;
+    let embedded = app.has_preview_embed();
     let active = app.documents.get(app.active_doc).map(|doc| {
         let rel = app
             .project
@@ -122,13 +129,60 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
         golos_medium(13.0),
         SUB,
     );
-    p.text(
-        Pos2::new(r.right() - 12.0, header.center().y),
-        Align2::RIGHT_CENTER,
-        if running { "запущен" } else { "внешнее окно" },
-        mono(11.0),
-        QUIET,
-    );
+
+    let mut toggle_expand = false;
+    let mut stop = false;
+    if running {
+        let stop_rect = Rect::from_min_size(
+            Pos2::new(r.right() - 12.0 - 46.0, header.center().y - 12.0),
+            Vec2::new(46.0, 24.0),
+        );
+        let toggle_rect = Rect::from_min_size(
+            Pos2::new(stop_rect.left() - 8.0 - 74.0, header.center().y - 12.0),
+            Vec2::new(74.0, 24.0),
+        );
+        let stop_resp = ui.interact(
+            stop_rect,
+            ui.scope_id().with("preview-stop"),
+            Sense::click(),
+        );
+        let toggle_resp = ui.interact(
+            toggle_rect,
+            ui.scope_id().with("preview-expand"),
+            Sense::click(),
+        );
+        if stop_resp.hovered() || toggle_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        p.text(
+            stop_rect.center(),
+            Align2::CENTER_CENTER,
+            "Стоп",
+            golos_medium(12.0),
+            if stop_resp.hovered() { ERROR } else { QUIET },
+        );
+        p.text(
+            toggle_rect.center(),
+            Align2::CENTER_CENTER,
+            if expanded { "Свернуть" } else { "Развернуть" },
+            golos_medium(12.0),
+            if toggle_resp.hovered() { TEXT } else { QUIET },
+        );
+        if stop_resp.clicked() {
+            stop = true;
+        }
+        if toggle_resp.clicked() {
+            toggle_expand = true;
+        }
+    } else {
+        p.text(
+            Pos2::new(r.right() - 12.0, header.center().y),
+            Align2::RIGHT_CENTER,
+            "внешнее окно",
+            mono(11.0),
+            QUIET,
+        );
+    }
 
     let footer = Rect::from_min_size(
         Pos2::new(r.left(), r.bottom() - 36.0),
@@ -149,7 +203,11 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
     p.text(
         Pos2::new(r.right() - 12.0, footer.center().y),
         Align2::RIGHT_CENTER,
-        "qmlpreview / qml",
+        if embedded {
+            "встроено в панель"
+        } else {
+            "qmlpreview / qml"
+        },
         mono(11.0),
         QUIET,
     );
@@ -158,6 +216,29 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
         Pos2::new(r.left(), header.bottom() + 1.0),
         Pos2::new(r.right(), footer.top() - 1.0),
     );
+    app.preview_rect = Some(body);
+
+    if toggle_expand {
+        app.preview_expanded = !app.preview_expanded;
+    }
+    if stop {
+        app.stop_preview();
+    }
+
+    if expanded && running {
+        // The native preview window covers this area; the text is a fallback
+        // for the first frames before the window is embedded.
+        if !embedded {
+            ui.painter().text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                "Встраиваю окно предпросмотра…",
+                golos_medium(12.0),
+                QUIET,
+            );
+        }
+        return;
+    }
 
     ui.scope_builder(
         UiBuilder::new()
@@ -173,11 +254,28 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Окно предпросмотра открыто отдельно")
-                        .font(golos_medium(11.0))
-                        .color(QUIET),
+                    egui::RichText::new(if embedded {
+                        "Окно встроено в панель"
+                    } else {
+                        "Окно открыто отдельно"
+                    })
+                    .font(golos_medium(11.0))
+                    .color(QUIET),
                 );
                 ui.add_space(16.0);
+                let expand = ui.add_sized(
+                    [200.0, 34.0],
+                    egui::Button::new(
+                        egui::RichText::new("Развернуть предпросмотр")
+                            .font(golos_medium(12.0))
+                            .color(BLACK),
+                    )
+                    .fill(WHITE),
+                );
+                if expand.clicked() {
+                    app.preview_expanded = true;
+                }
+                ui.add_space(8.0);
                 let stop = ui.add_sized(
                     [200.0, 34.0],
                     egui::Button::new(
@@ -190,20 +288,6 @@ fn qml_preview(ui: &mut egui::Ui, app: &mut FrameApp) {
                 );
                 if stop.clicked() {
                     app.stop_preview();
-                }
-                ui.add_space(8.0);
-                let restart = ui.add_sized(
-                    [200.0, 34.0],
-                    egui::Button::new(
-                        egui::RichText::new("Перезапустить")
-                            .font(golos_medium(12.0))
-                            .color(TEXT),
-                    )
-                    .fill(FIELD)
-                    .stroke(Stroke::new(1.0, LINE)),
-                );
-                if restart.clicked() {
-                    app.start_preview_project();
                 }
             } else {
                 ui.label(

@@ -6,6 +6,7 @@ mod project;
 mod settings;
 mod theme;
 mod ui;
+mod win32;
 mod workspace;
 
 fn main() -> eframe::Result {
