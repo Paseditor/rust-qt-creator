@@ -13,6 +13,7 @@ use crate::editor;
 use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
+use crate::search::{SearchHit, SearchJob};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
 use crate::win32;
 use crate::{ui, workspace};
@@ -143,6 +144,11 @@ pub struct FrameApp {
     pub find_matches: Vec<FindMatch>,
     pub find_index: usize,
     find_focus: bool,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_results: Vec<SearchHit>,
+    pub search_job: Option<SearchJob>,
+    search_focus: bool,
     pub completion_items: Vec<lsp::CompletionItem>,
     pub completion_open: bool,
     pub completion_index: usize,
@@ -230,6 +236,11 @@ impl FrameApp {
             find_matches: Vec::new(),
             find_index: 0,
             find_focus: false,
+            search_open: false,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_job: None,
+            search_focus: false,
             completion_items: Vec::new(),
             completion_open: false,
             completion_index: 0,
@@ -277,6 +288,7 @@ impl FrameApp {
         self.stop_lsp();
         self.build_job = None;
         self.close_find();
+        self.stop_project_search();
         match Project::open(root.clone()) {
             Ok(mut project) => {
                 let saved = self.settings.project_settings(&project.root);
@@ -1337,6 +1349,142 @@ impl FrameApp {
         self.find_index = 0;
     }
 
+    pub fn open_project_search(&mut self) {
+        if self.screen != Screen::Project {
+            return;
+        }
+        self.search_open = true;
+        self.search_focus = true;
+    }
+
+    pub fn start_project_search(&mut self) {
+        let query = self.search_query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let Some(root) = self.project.as_ref().map(|project| project.root.clone()) else {
+            return;
+        };
+        self.stop_project_search();
+        self.search_job = Some(SearchJob::start(root, query));
+    }
+
+    pub fn drain_project_search(&mut self, ctx: &egui::Context) {
+        let (results, running) = match &self.search_job {
+            Some(job) => (job.results(), job.is_running()),
+            None => return,
+        };
+        self.search_results = results;
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else {
+            let count = self.search_results.len();
+            self.search_job = None;
+            self.message(format!("Поиск: {count} совпадений."));
+        }
+    }
+
+    pub fn stop_project_search(&mut self) {
+        // Dropping the job signals the worker and joins it, so results and
+        // threads never leak across searches or projects.
+        self.search_job = None;
+        self.search_results.clear();
+    }
+
+    fn search_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Поиск по проекту")
+                    .font(crate::theme::golos_medium(13.0))
+                    .color(crate::theme::SUB),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").clicked() {
+                    self.search_open = false;
+                    self.stop_project_search();
+                }
+            });
+        });
+
+        let query_id = egui::Id::unique("search-query");
+        if self.search_focus {
+            ui.memory_mut(|memory| memory.request_focus(query_id));
+            self.search_focus = false;
+        }
+        let query = ui.add(
+            egui::TextEdit::singleline(&mut self.search_query)
+                .hint_text("Найти в проекте")
+                .id(query_id)
+                .desired_width(ui.available_width())
+                .font(crate::theme::mono(12.0)),
+        );
+        if query.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.start_project_search();
+            // egui gives up focus on Enter; re-grab so repeated Enter keeps
+            // re-running the search.
+            self.search_focus = true;
+        }
+
+        let running = self
+            .search_job
+            .as_ref()
+            .map(|job| job.is_running())
+            .unwrap_or(false);
+        let status = if running {
+            "Поиск…".to_owned()
+        } else if self.search_results.is_empty() {
+            String::new()
+        } else {
+            format!("{} совпадений", self.search_results.len())
+        };
+        if !status.is_empty() {
+            ui.label(
+                egui::RichText::new(status)
+                    .font(crate::theme::mono(11.0))
+                    .color(crate::theme::QUIET),
+            );
+        }
+
+        let mut picked: Option<usize> = None;
+        let root = self.project.as_ref().map(|project| project.root.clone());
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let width = ui.available_width();
+            for (index, hit) in self.search_results.iter().enumerate() {
+                let rel = match &root {
+                    Some(root) => hit
+                        .path
+                        .strip_prefix(root)
+                        .unwrap_or(&hit.path)
+                        .display()
+                        .to_string(),
+                    None => hit.path.display().to_string(),
+                };
+                let label = format!("{}:{}  {}", rel, hit.line, hit.preview);
+                let response = ui.add_sized(
+                    [width, 18.0],
+                    egui::Button::new(
+                        egui::RichText::new(label)
+                            .font(crate::theme::mono(11.0))
+                            .color(crate::theme::TEXT),
+                    ),
+                );
+                if response.clicked() {
+                    picked = Some(index);
+                }
+            }
+        });
+        if let Some(index) = picked {
+            let hit = self.search_results[index].clone();
+            self.open_file(hit.path.clone());
+            if let Some(doc) = self.documents.get_mut(self.active_doc) {
+                if doc.path == hit.path {
+                    doc.goto_line = Some(hit.line);
+                    doc.goto_column = Some(hit.column);
+                }
+            }
+        }
+    }
+
     /// Recompute matches for the active document and keep the index valid.
     pub fn refresh_matches(&mut self) {
         let matches = match self.documents.get(self.active_doc) {
@@ -2017,8 +2165,21 @@ impl eframe::App for FrameApp {
         self.check_run(ui.ctx());
         self.poll_lsp(ui.ctx());
         self.drain_debug(ui.ctx());
+        self.drain_project_search(ui.ctx());
 
         let ctrl = ui.input(|i| i.modifiers.ctrl);
+        // Most specific shortcut first: Ctrl+Shift+F must not also open the
+        // per-file find bar (consume_key matches modifiers logically).
+        if ui
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F))
+        {
+            if self.search_open {
+                self.search_open = false;
+                self.stop_project_search();
+            } else {
+                self.open_project_search();
+            }
+        }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
             self.pick_project();
         }
@@ -2058,6 +2219,12 @@ impl eframe::App for FrameApp {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.close_find();
+        }
+        if self.search_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.search_open = false;
+            self.stop_project_search();
         }
         // Focus left the editor: nothing keeps the anchor valid.
         if self.completion_open && self.last_caret_index.is_none() {
@@ -2198,6 +2365,21 @@ impl eframe::App for FrameApp {
                                 .inner_margin(egui::Margin::ZERO),
                         )
                         .show(ui, |ui| workspace::debug_panel(self, ui));
+                }
+
+                if self.search_open {
+                    egui::Panel::right("search-panel")
+                        .default_size(380.0)
+                        .min_size(300.0)
+                        .max_size(480.0)
+                        .resizable(true)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::theme::RAIL)
+                                .inner_margin(egui::Margin::same(12)),
+                        )
+                        .show(ui, |ui| self.search_panel(ui));
                 }
 
                 egui::CentralPanel::default()
