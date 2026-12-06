@@ -34,10 +34,21 @@ pub struct Location {
     pub column: usize,
 }
 
+/// One row of the workspace-symbol quick open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub detail: String,
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
 enum RequestKind {
     Definition,
     Hover,
     Completion,
+    Symbol,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +79,7 @@ pub struct LspClient {
     definitions: Vec<Location>,
     hover: Option<String>,
     completions: Vec<CompletionItem>,
+    symbols: Vec<Symbol>,
 }
 
 impl LspClient {
@@ -120,6 +132,7 @@ impl LspClient {
             definitions: Vec::new(),
             hover: None,
             completions: Vec::new(),
+            symbols: Vec::new(),
         };
         let id = client.request_id();
         client.initialize_id = Some(id);
@@ -227,6 +240,16 @@ impl LspClient {
         std::mem::take(&mut self.completions)
     }
 
+    /// Search workspace symbols; only fires once clangd is initialized
+    /// (`request` refuses otherwise).
+    pub fn request_workspace_symbol(&mut self, query: &str) -> bool {
+        self.request(RequestKind::Symbol, "workspace/symbol", json!({ "query": query }))
+    }
+
+    pub fn take_symbols(&mut self) -> Vec<Symbol> {
+        std::mem::take(&mut self.symbols)
+    }
+
     pub fn poll(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -270,6 +293,7 @@ impl LspClient {
                 RequestKind::Definition => self.definitions = parse_definition(&value["result"]),
                 RequestKind::Hover => self.hover = parse_hover(&value["result"]),
                 RequestKind::Completion => self.completions = parse_completion(&value["result"]),
+                RequestKind::Symbol => self.symbols = parse_workspace_symbols(&value["result"]),
             }
             return;
         }
@@ -562,8 +586,70 @@ fn parse_completion(result: &Value) -> Vec<CompletionItem> {
         .collect()
 }
 
-fn language_id(path: &Path) -> &'static str {
-    match path
+/// Russian display name for the common LSP symbol kinds.
+fn symbol_kind_name(kind: u64) -> &'static str {
+    match kind {
+        1 => "файл",
+        2 | 4 => "модуль",
+        3 => "пространство имён",
+        5 => "класс",
+        6 => "метод",
+        7 => "свойство",
+        8 => "поле",
+        9 => "конструктор",
+        10 => "перечисление",
+        11 => "интерфейс",
+        12 => "функция",
+        13 => "переменная",
+        14 => "константа",
+        22 => "элемент перечисления",
+        23 => "структура",
+        26 => "параметр типа",
+        _ => "символ",
+    }
+}
+
+/// Parse a `workspace/symbol` result. `SymbolInformation` items carry a full
+/// `location` (`uri` + `range`); newer `WorkspaceSymbol` items may carry only
+/// `{"uri": ...}`. Line/column are 1-based, defaulting to 1 when there is no
+/// range; capped at 100 items.
+pub fn parse_workspace_symbols(result: &Value) -> Vec<Symbol> {
+    let Value::Array(items) = result else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_owned();
+            let container = item
+                .get("containerName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let detail = if container.is_empty() {
+                symbol_kind_name(item.get("kind").and_then(Value::as_u64).unwrap_or(0)).to_owned()
+            } else {
+                container.to_owned()
+            };
+            let location = &item["location"];
+            let uri = location
+                .get("uri")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("uri").and_then(Value::as_str))?;
+            let path = uri_to_path(uri)?;
+            let start = &location["range"]["start"];
+            Some(Symbol {
+                name,
+                detail,
+                path,
+                line: start.get("line").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
+                column: start.get("character").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
+            })
+        })
+        .take(100)
+        .collect()
+}
+
+fn language_id(path: &Path) -> &'static str {    match path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
@@ -962,6 +1048,37 @@ mod tests {
 
         let many: Vec<Value> = (0..205).map(|i| json!({ "label": format!("n{i}") })).collect();
         assert_eq!(parse_completion(&Value::Array(many)).len(), 200);
+    }
+
+    #[test]
+    fn parses_workspace_symbols() {
+        let value = json!([
+            { "name": "main", "kind": 12, "location": { "uri": "file:///D:/p/main.cpp", "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 4, "character": 4 } } } }
+        ]);
+        let syms = parse_workspace_symbols(&value);
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "main");
+        assert_eq!(syms[0].detail, "функция");
+        assert_eq!(syms[0].path, PathBuf::from(r"D:\p\main.cpp"));
+        assert_eq!((syms[0].line, syms[0].column), (5, 1));
+    }
+
+    #[test]
+    fn parses_workspace_symbol_without_range() {
+        let value = json!([
+            { "name": "App", "kind": 5, "containerName": "core", "location": { "uri": "file:///D:/p/core/App.h" } }
+        ]);
+        let syms = parse_workspace_symbols(&value);
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].detail, "core");
+        assert_eq!(syms[0].path, PathBuf::from(r"D:\p\core\App.h"));
+        assert_eq!((syms[0].line, syms[0].column), (1, 1));
+        assert!(parse_workspace_symbols(&Value::Null).is_empty());
+
+        let many: Vec<Value> = (0..150)
+            .map(|i| json!({ "name": format!("s{i}"), "location": { "uri": "file:///D:/p/a.cpp" } }))
+            .collect();
+        assert_eq!(parse_workspace_symbols(&Value::Array(many)).len(), 100);
     }
 
     #[test]

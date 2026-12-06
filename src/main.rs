@@ -6,6 +6,7 @@ mod editor;
 mod lsp;
 mod model;
 mod project;
+mod quickopen;
 mod search;
 mod settings;
 mod theme;

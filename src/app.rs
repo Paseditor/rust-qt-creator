@@ -13,6 +13,7 @@ use crate::editor;
 use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
+use crate::quickopen::{self, QuickItem, QuickMode, QuickOpenState};
 use crate::search::{SearchHit, SearchJob};
 use crate::settings::{self, Kit, ProjectSettings, Settings};
 use crate::win32;
@@ -149,6 +150,9 @@ pub struct FrameApp {
     pub search_results: Vec<SearchHit>,
     pub search_job: Option<SearchJob>,
     search_focus: bool,
+    pub quick_open: Option<QuickOpenState>,
+    quick_focus: bool,
+    quick_sent: String,
     pub completion_items: Vec<lsp::CompletionItem>,
     pub completion_open: bool,
     pub completion_index: usize,
@@ -241,6 +245,9 @@ impl FrameApp {
             search_results: Vec::new(),
             search_job: None,
             search_focus: false,
+            quick_open: None,
+            quick_focus: false,
+            quick_sent: String::new(),
             completion_items: Vec::new(),
             completion_open: false,
             completion_index: 0,
@@ -288,6 +295,7 @@ impl FrameApp {
         self.stop_lsp();
         self.build_job = None;
         self.close_find();
+        self.close_quick();
         self.stop_project_search();
         match Project::open(root.clone()) {
             Ok(mut project) => {
@@ -1190,6 +1198,24 @@ impl FrameApp {
             self.completion_index = 0;
             self.completion_pending = false;
         }
+        let symbols = lsp.take_symbols();
+        if !symbols.is_empty() {
+            if let Some(quick) = self.quick_open.as_mut() {
+                if quick.mode == QuickMode::Symbols {
+                    quick.items = symbols
+                        .into_iter()
+                        .map(|symbol| QuickItem {
+                            label: symbol.name,
+                            path: symbol.path,
+                            line: symbol.line,
+                            column: symbol.column,
+                            detail: symbol.detail,
+                        })
+                        .collect();
+                    quick.index = quick.index.min(quick.items.len().saturating_sub(1));
+                }
+            }
+        }
         if let Some(loc) = definitions.first() {
             self.open_file(loc.path.clone());
             let key = lsp::path_key(&loc.path);
@@ -1389,6 +1415,88 @@ impl FrameApp {
         // threads never leak across searches or projects.
         self.search_job = None;
         self.search_results.clear();
+    }
+
+    pub fn open_quick(&mut self, mode: QuickMode) {
+        if self.screen != Screen::Project {
+            return;
+        }
+        self.close_completion();
+        self.close_find();
+        self.quick_open = Some(QuickOpenState {
+            mode,
+            query: String::new(),
+            index: 0,
+            items: Vec::new(),
+        });
+        self.quick_focus = true;
+        self.quick_sent.clear();
+        self.refresh_quick();
+    }
+
+    /// Files: fuzzy-filter the project tree. Symbols: (re)send the clangd
+    /// request; the response is mapped to items in `poll_lsp`.
+    pub fn refresh_quick(&mut self) {
+        let Some(quick) = &mut self.quick_open else {
+            return;
+        };
+        match quick.mode {
+            QuickMode::Files => {
+                let query = quick.query.clone();
+                let Some(project) = self.project.as_ref() else {
+                    return;
+                };
+                let paths = quickopen::collect_files(&project.tree);
+                let items = quickopen::filter_files(&paths, &project.root, &query);
+                quick.items = items;
+                quick.index = quick.index.min(quick.items.len().saturating_sub(1));
+            }
+            QuickMode::Symbols => {
+                let query = quick.query.trim().to_owned();
+                if query.is_empty() {
+                    quick.items.clear();
+                    return;
+                }
+                if query != self.quick_sent {
+                    let requested = self
+                        .lsp
+                        .as_mut()
+                        .map(|lsp| lsp.request_workspace_symbol(&query))
+                        .unwrap_or(false);
+                    if requested {
+                        self.quick_sent = query;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn accept_quick(&mut self) {
+        let Some(item) = self
+            .quick_open
+            .as_ref()
+            .and_then(|quick| quick.items.get(quick.index))
+            .cloned()
+        else {
+            return;
+        };
+        let goto = (item.line, item.column);
+        self.close_quick();
+        self.open_file(item.path.clone());
+        if goto != (1, 1) {
+            let key = lsp::path_key(&item.path);
+            if let Some(doc) = self.documents.get_mut(self.active_doc) {
+                if lsp::path_key(&doc.path) == key {
+                    doc.goto_line = Some(goto.0);
+                    doc.goto_column = Some(goto.1);
+                }
+            }
+        }
+    }
+
+    pub fn close_quick(&mut self) {
+        self.quick_open = None;
+        self.quick_sent.clear();
     }
 
     fn search_panel(&mut self, ui: &mut egui::Ui) {
@@ -2047,6 +2155,9 @@ fn resolve_path(root: &Path, value: &str) -> PathBuf {
 /// them, so Enter can only accept an item the user actually saw.
 const COMPLETION_ROWS: usize = 12;
 
+/// Visible quick open rows; longer lists scroll.
+const QUICK_ROWS: usize = 12;
+
 /// Word-chunk under the caret (char indices), stopping at punctuation.
 pub fn completion_prefix_range(text: &str, caret: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
@@ -2180,6 +2291,18 @@ impl eframe::App for FrameApp {
                 self.open_project_search();
             }
         }
+        if ui
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P))
+        {
+            self.open_quick(QuickMode::Files);
+        }
+        // Consume before the plain Ctrl+O check below so Ctrl+Shift+O never
+        // also opens the project picker.
+        if ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::O)
+        }) {
+            self.open_quick(QuickMode::Symbols);
+        }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
             self.pick_project();
         }
@@ -2213,6 +2336,48 @@ impl eframe::App for FrameApp {
             }
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
                 self.request_completion();
+            }
+        }
+        // The quick open popup owns Esc/Up/Down/Enter while it is open; the
+        // find/search Esc handlers below never see them.
+        let mut quick_close = false;
+        let mut quick_accept = false;
+        let mut quick_step = 0i32;
+        if self.quick_open.is_some() {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    quick_close = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    quick_step = 1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    quick_step = -1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    quick_accept = true;
+                }
+            });
+        }
+        if quick_close {
+            self.close_quick();
+        }
+        if quick_step != 0 {
+            if let Some(quick) = &mut self.quick_open {
+                if !quick.items.is_empty() {
+                    let count = quick.items.len() as i32;
+                    let current = quick.index.min(quick.items.len() - 1) as i32;
+                    quick.index = (current + quick_step).clamp(0, count - 1) as usize;
+                }
+            }
+        }
+        if quick_accept {
+            self.refresh_quick();
+            self.accept_quick();
+            // Enter made egui's TextEdit give up focus; keep it usable when
+            // nothing was accepted.
+            if self.quick_open.is_some() {
+                self.quick_focus = true;
             }
         }
         if self.find_open
@@ -2474,6 +2639,70 @@ impl eframe::App for FrameApp {
                         });
                     });
                 });
+        }
+
+        if let Some(quick) = self.quick_open.as_mut() {
+            let mut picked: Option<usize> = None;
+            let mut changed = false;
+            let focus = self.quick_focus;
+            self.quick_focus = false;
+            egui::Area::new(egui::Id::unique("quick-open"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(520.0);
+                        let query_id = egui::Id::unique("quick-query");
+                        if focus {
+                            ui.memory_mut(|memory| memory.request_focus(query_id));
+                        }
+                        let hint = match quick.mode {
+                            QuickMode::Files => "Файл проекта…",
+                            QuickMode::Symbols => "Символ в проекте…",
+                        };
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut quick.query)
+                                .hint_text(hint)
+                                .id(query_id)
+                                .desired_width(500.0)
+                                .font(crate::theme::mono(12.0)),
+                        );
+                        changed = field.changed();
+                        egui::ScrollArea::vertical()
+                            .max_height(QUICK_ROWS as f32 * 18.0)
+                            .show(ui, |ui| {
+                                for (index, item) in quick.items.iter().enumerate() {
+                                    let text = if item.detail.is_empty() {
+                                        item.label.clone()
+                                    } else {
+                                        format!("{}  {}", item.label, item.detail)
+                                    };
+                                    let response = ui.selectable_label(
+                                        index == quick.index,
+                                        egui::RichText::new(text)
+                                            .font(crate::theme::mono(11.0)),
+                                    );
+                                    if index == quick.index {
+                                        response.scroll_to_me(Some(egui::Align::Min));
+                                    }
+                                    if response.clicked() {
+                                        picked = Some(index);
+                                    }
+                                }
+                            });
+                    });
+                });
+            if changed {
+                self.refresh_quick();
+            }
+            // Accept after the iteration, never inside it: the closure only
+            // borrows `self.quick_open` mutably.
+            if let Some(index) = picked {
+                if let Some(quick) = &mut self.quick_open {
+                    quick.index = index;
+                }
+                self.accept_quick();
+            }
         }
 
         self.sync_preview_embed(frame, ui.ctx());
