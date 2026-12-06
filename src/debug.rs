@@ -36,6 +36,12 @@ pub struct Breakpoint {
     pub line: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variable {
+    pub name: String,
+    pub value: String,
+}
+
 pub struct GdbSession {
     stdin: ChildStdin,
     child: Child,
@@ -44,6 +50,8 @@ pub struct GdbSession {
     pub state: DebugState,
     pub frames: Vec<Frame>,
     pub breakpoints: Vec<Breakpoint>,
+    pub variables: Vec<Variable>,
+    pub evaluated: Option<String>,
     pub output: Vec<String>,
     pub status: String,
 }
@@ -82,6 +90,8 @@ impl GdbSession {
             state: DebugState::Starting,
             frames: Vec::new(),
             breakpoints: Vec::new(),
+            variables: Vec::new(),
+            evaluated: None,
             output: Vec::new(),
             status: String::new(),
         };
@@ -138,7 +148,11 @@ impl GdbSession {
         }
         if let Some(record) = line.strip_prefix("^done") {
             let record = record.trim_start_matches(',');
-            if record.contains("stack=[") {
+            if record.contains("variables=[") {
+                self.variables = parse_variables(record);
+            } else if let Some(value) = record.strip_prefix("value=") {
+                self.evaluated = Some(mi_string(value));
+            } else if record.contains("stack=[") {
                 self.frames = parse_stack(record);
             } else if record.contains("bkpt={") {
                 if let Some(bp) = parse_breakpoint(record) {
@@ -158,7 +172,10 @@ impl GdbSession {
                 if let Some(frame) = first_frame(record) {
                     self.frames = vec![frame];
                 }
+                self.variables.clear();
+                self.evaluated = None;
                 self.send("-stack-list-frames");
+                self.send("-stack-list-variables --all-values");
             }
             return;
         }
@@ -169,6 +186,9 @@ impl GdbSession {
         if let Some(record) = line.strip_prefix("^error") {
             let record = record.trim_start_matches(',');
             if let Some(msg) = field(record, "msg") {
+                if self.state == DebugState::Paused {
+                    self.evaluated = Some(format!("Ошибка: {}", mi_string(msg)));
+                }
                 self.output.push(mi_string(msg));
             }
             return;
@@ -229,6 +249,20 @@ impl GdbSession {
 
     pub fn delete_breakpoint(&mut self, number: usize) {
         self.send(&format!("-break-delete {number}"));
+    }
+
+    // ponytail: unused until the watch UI task wires it; remove the allow then
+    #[allow(dead_code)]
+    pub fn evaluate(&mut self, expression: &str) {
+        let expression = expression.trim();
+        if expression.is_empty() {
+            self.evaluated = None;
+            return;
+        }
+        self.send(&format!(
+            "-data-evaluate-expression \"{}\"",
+            escape_arg(expression)
+        ));
     }
 
     pub fn is_running(&self) -> bool {
@@ -451,6 +485,30 @@ fn first_frame(text: &str) -> Option<Frame> {
     parse_frame(content)
 }
 
+fn parse_variables(text: &str) -> Vec<Variable> {
+    let Some(start) = text.find("variables=[") else {
+        return Vec::new();
+    };
+    let Some(content) = bracket_content(&text[start..], '[', ']') else {
+        return Vec::new();
+    };
+    split_top(content)
+        .into_iter()
+        .filter_map(|item| {
+            let item = item.trim();
+            let item = item
+                .strip_prefix('{')
+                .and_then(|item| item.strip_suffix('}'))
+                .unwrap_or(item);
+            let name = field(item, "name")
+                .map(mi_string)
+                .filter(|name| !name.is_empty())?;
+            let value = field(item, "value").map(mi_string).unwrap_or_default();
+            Some(Variable { name, value })
+        })
+        .collect()
+}
+
 fn plain_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
@@ -553,6 +611,25 @@ mod tests {
     fn unescapes_mi_strings() {
         assert_eq!(unescape(r#"a\"b\\c\nd\te"#), "a\"b\\c\nd\te");
         assert_eq!(unescape(r#"\033[0m"#), "\u{1b}[0m");
+    }
+
+    #[test]
+    fn parses_variables_list() {
+        let rec = r#"^done,variables=[{name="argc",value="1"},{name="argv",value="0x1"},{name="s",value="{a,b}"}]"#;
+        let vars = parse_variables(rec);
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[0], Variable { name: "argc".into(), value: "1".into() });
+        assert_eq!(vars[2].value, "{a,b}");
+        assert!(parse_variables("^done,variables=[]").is_empty());
+        assert!(parse_variables("^done,other=[1]").is_empty());
+    }
+
+    #[test]
+    fn parses_evaluate_value() {
+        let line = r#"^done,value="42""#;
+        let value = line.strip_prefix("^done,value=").unwrap();
+        assert_eq!(mi_string(value), "42");
+        assert_eq!(mi_string(r#""a\"b\n""#), "a\"b\n");
     }
 
     #[test]
