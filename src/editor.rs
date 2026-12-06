@@ -271,6 +271,7 @@ pub fn code_editor(
     diagnostics: &[Diagnostic],
     breakpoints: &[usize],
     goto: Option<(usize, usize)>,
+    find_matches: &[(usize, usize)],
 ) -> EditorOutput {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
@@ -400,6 +401,9 @@ pub fn code_editor(
                     if !diagnostics.is_empty() {
                         draw_diagnostics(ui, edit_rect, text, diagnostics);
                     }
+                    if !find_matches.is_empty() {
+                        draw_find_matches(ui, edit_rect, text, find_matches);
+                    }
                     (out.response.changed(), caret, caret_index)
                 })
                 .inner;
@@ -440,6 +444,54 @@ pub fn code_editor(
             }
         })
         .inner
+}
+
+fn draw_find_matches(
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    matches: &[(usize, usize)],
+) {
+    let char_width = ui
+        .painter()
+        .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
+        .size()
+        .x
+        .max(1.0);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let painter = ui.painter();
+    let color = Color32::from_rgba_unmultiplied(233, 183, 123, 45);
+    for (start, end) in matches {
+        if *end > text.len()
+            || !text.is_char_boundary(*start)
+            || !text.is_char_boundary(*end)
+        {
+            continue;
+        }
+        // Byte offsets -> char indices, then reuse the line/column logic.
+        let (line, column) = line_column(text, text[..*start].chars().count());
+        let (end_line, end_column) = line_column(text, text[..*end].chars().count());
+        if line > lines.len() {
+            continue;
+        }
+        let chars = lines[line - 1].chars().count();
+        let first = column.saturating_sub(1).min(chars);
+        let last = if end_line == line {
+            end_column.saturating_sub(1)
+        } else {
+            chars
+        }
+        .clamp(first, chars.max(first + 1));
+        let y = rect.top() + (line - 1) as f32 * LINE_HEIGHT;
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + first as f32 * char_width, y),
+                egui::vec2((last - first) as f32 * char_width, LINE_HEIGHT),
+            ),
+            0.0,
+            color,
+        );
+    }
 }
 
 fn draw_diagnostics(

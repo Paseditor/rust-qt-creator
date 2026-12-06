@@ -137,6 +137,12 @@ pub struct FrameApp {
     pub designer_gesture: Option<DesignerGesture>,
     pub designer_gesture_geom: Option<(i32, i32, i32, i32)>,
     pub lsp: Option<LspClient>,
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_replace: String,
+    pub find_matches: Vec<FindMatch>,
+    pub find_index: usize,
+    find_focus: bool,
     pub completion_items: Vec<lsp::CompletionItem>,
     pub completion_open: bool,
     pub completion_index: usize,
@@ -218,6 +224,12 @@ impl FrameApp {
             designer_gesture: None,
             designer_gesture_geom: None,
             lsp: None,
+            find_open: false,
+            find_query: String::new(),
+            find_replace: String::new(),
+            find_matches: Vec::new(),
+            find_index: 0,
+            find_focus: false,
             completion_items: Vec::new(),
             completion_open: false,
             completion_index: 0,
@@ -1290,6 +1302,86 @@ impl FrameApp {
         self.completion_pos = None;
     }
 
+    pub fn open_find(&mut self) {
+        self.close_completion();
+        self.find_open = true;
+        self.find_focus = true;
+        self.refresh_matches();
+        self.find_index = 0;
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_replace.clear();
+        self.find_matches.clear();
+        self.find_index = 0;
+    }
+
+    /// Recompute matches for the active document and keep the index valid.
+    pub fn refresh_matches(&mut self) {
+        let matches = match self.documents.get(self.active_doc) {
+            Some(doc) => find_matches(&doc.text, &self.find_query),
+            None => Vec::new(),
+        };
+        self.find_matches = matches;
+        self.find_index = self.find_index.min(self.find_matches.len().saturating_sub(1));
+    }
+
+    fn jump_to_current(&mut self) {
+        let Some(m) = self.find_matches.get(self.find_index).copied() else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            doc.goto_line = Some(m.line);
+            doc.goto_column = Some(m.column);
+        }
+    }
+
+    pub fn find_next(&mut self, direction: i8) {
+        self.refresh_matches();
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len();
+        self.find_index = if direction < 0 {
+            (self.find_index + len - 1) % len
+        } else {
+            (self.find_index + 1) % len
+        };
+        self.jump_to_current();
+    }
+
+    pub fn replace_current(&mut self) {
+        self.refresh_matches();
+        let Some(m) = self.find_matches.get(self.find_index).copied() else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            if doc.text.is_char_boundary(m.start)
+                && doc.text.is_char_boundary(m.end)
+                && m.end <= doc.text.len()
+            {
+                doc.text.replace_range(m.start..m.end, &self.find_replace);
+                doc.dirty = true;
+            }
+        }
+        self.refresh_matches();
+    }
+
+    pub fn replace_all_matches(&mut self) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            doc.text = replace_all(&doc.text, &self.find_query, &self.find_replace);
+            doc.dirty = true;
+        }
+        self.refresh_matches();
+        self.find_index = 0;
+        self.jump_to_current();
+    }
+
     pub fn request_completion(&mut self) -> bool {
         let Some(doc) = self.documents.get(self.active_doc) else {
             return false;
@@ -1800,6 +1892,44 @@ pub fn completion_prefix_range(text: &str, caret: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// One literal, case-sensitive hit (byte offsets; 1-based line/column).
+#[derive(Clone, Copy)]
+pub struct FindMatch {
+    pub start: usize,
+    pub end: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
+pub fn find_matches(text: &str, query: &str) -> Vec<FindMatch> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+    for (start, _) in text.match_indices(query) {
+        let before = &text[..start];
+        let line = before.matches('\n').count() + 1;
+        let column = match before.rfind('\n') {
+            Some(pos) => text[pos + 1..start].chars().count() + 1,
+            None => before.chars().count() + 1,
+        };
+        matches.push(FindMatch {
+            start,
+            end: start + query.len(),
+            line,
+            column,
+        });
+    }
+    matches
+}
+
+pub fn replace_all(text: &str, query: &str, replacement: &str) -> String {
+    if query.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(query, replacement)
+}
+
 fn preferred_file(project: &Project, mode: Mode) -> Option<PathBuf> {
     let candidates: &[&str] = match mode {
         Mode::Cpp => &["src/Core/main.cpp", "src/main.cpp", "main.cpp"],
@@ -1868,24 +1998,38 @@ impl eframe::App for FrameApp {
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_active();
         }
-        if ui.input(|i| i.key_pressed(egui::Key::F8)) {
-            let direction = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
-            self.next_problem(direction);
+        if ui
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        {
+            self.open_find();
         }
-        if ui.input(|i| i.key_pressed(egui::Key::F9)) {
-            let line = self
-                .documents
-                .get(self.active_doc)
-                .map(|doc| doc.caret_line);
-            if let Some(line) = line {
-                self.toggle_breakpoint(line);
+        // While the find bar is open its field owns the keyboard; the global
+        // shortcuts below must not fire under the user's typing.
+        if !self.find_open {
+            if ui.input(|i| i.key_pressed(egui::Key::F8)) {
+                let direction = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                self.next_problem(direction);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+                let line = self
+                    .documents
+                    .get(self.active_doc)
+                    .map(|doc| doc.caret_line);
+                if let Some(line) = line {
+                    self.toggle_breakpoint(line);
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::F12)) {
+                self.request_definition();
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
+                self.request_completion();
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::F12)) {
-            self.request_definition();
-        }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
-            self.request_completion();
+        if self.find_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_find();
         }
         // Focus left the editor: nothing keeps the anchor valid.
         if self.completion_open && self.last_caret_index.is_none() {
@@ -2038,6 +2182,84 @@ impl eframe::App for FrameApp {
                         workspace::show(self, ui);
                     });
             }
+        }
+
+        if self.find_open {
+            egui::Area::new(egui::Id::unique("find-bar"))
+                .anchor(egui::Align2::RIGHT_TOP, [-18.0, 120.0])
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(360.0);
+                        let font = crate::theme::mono(11.0);
+                        ui.horizontal(|ui| {
+                            let query = ui.add(
+                                egui::TextEdit::singleline(&mut self.find_query)
+                                    .hint_text("Найти")
+                                    .id(egui::Id::unique("find-query"))
+                                    .desired_width(220.0)
+                                    .font(font.clone()),
+                            );
+                            if self.find_focus {
+                                query.request_focus();
+                                self.find_focus = false;
+                            }
+                            if query.changed() {
+                                // Jump to the first hit; the editor's goto
+                                // grabs focus, so take it right back.
+                                self.refresh_matches();
+                                self.find_index = 0;
+                                self.jump_to_current();
+                                self.find_focus = true;
+                            }
+                            if query.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                let dir = if ui.input(|i| i.modifiers.shift) {
+                                    -1
+                                } else {
+                                    1
+                                };
+                                self.find_next(dir);
+                                self.find_focus = true;
+                            }
+                            let counter = if self.find_matches.is_empty() {
+                                "0/0".to_owned()
+                            } else {
+                                format!("{}/{}", self.find_index + 1, self.find_matches.len())
+                            };
+                            ui.label(
+                                egui::RichText::new(counter)
+                                    .font(crate::theme::mono(11.0))
+                                    .color(crate::theme::QUIET),
+                            );
+                            if ui.button("↑").clicked() {
+                                self.find_next(-1);
+                            }
+                            if ui.button("↓").clicked() {
+                                self.find_next(1);
+                            }
+                            if ui.button("×").clicked() {
+                                self.close_find();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.find_replace)
+                                    .hint_text("Заменить")
+                                    .id(egui::Id::unique("find-replace"))
+                                    .desired_width(220.0)
+                                    .font(font),
+                            );
+                            if ui.button("Заменить").clicked() {
+                                self.replace_current();
+                            }
+                            if ui.button("Все").clicked() {
+                                self.replace_all_matches();
+                            }
+                        });
+                    });
+                });
         }
 
         self.sync_preview_embed(frame, ui.ctx());
@@ -2320,6 +2542,71 @@ mod tests {
         assert!(app.documents[app.active_doc].text.contains("First"));
         app.save_active();
         assert!(fs::read_to_string(&path).unwrap().contains("First"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_matches_reports_lines_and_columns() {
+        let matches = find_matches("one two\none", "one");
+        assert_eq!(matches.len(), 2);
+        assert_eq!((matches[0].line, matches[0].column), (1, 1));
+        assert_eq!((matches[1].line, matches[1].column), (2, 1));
+        assert_eq!(matches[1].start, 8);
+        assert!(find_matches("abc", "").is_empty());
+        assert!(find_matches("abc", "zzz").is_empty());
+    }
+
+    #[test]
+    fn replace_all_is_literal() {
+        assert_eq!(replace_all("a.b a.b", "a.b", "x"), "x x");
+        assert_eq!(replace_all("abc", "", "x"), "abc");
+        assert_eq!(replace_all("abc", "b", ""), "ac");
+    }
+
+    #[test]
+    fn replace_current_clamps_index_and_replace_all_jumps() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-find-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "one one\none\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path.clone());
+        app.find_query = "one".to_owned();
+        app.find_replace = "x".to_owned();
+        app.open_find();
+        assert!(app.find_open);
+        assert_eq!(app.find_matches.len(), 3);
+        assert_eq!(app.find_index, 0);
+
+        app.find_index = 2;
+        app.replace_current();
+        let doc = &app.documents[app.active_doc];
+        assert_eq!(doc.text, "one one\nx\n");
+        assert!(doc.dirty);
+        assert_eq!(app.find_matches.len(), 2);
+        assert_eq!(app.find_index, 1);
+
+        // A replacement that still matches keeps a jump target alive.
+        app.find_replace = "one1".to_owned();
+        app.replace_all_matches();
+        let doc = &app.documents[app.active_doc];
+        assert_eq!(doc.text, "one1 one1\nx\n");
+        assert_eq!(app.find_index, 0);
+        assert_eq!(doc.goto_line, Some(1));
+        assert_eq!(doc.goto_column, Some(1));
+
+        app.close_find();
+        assert!(!app.find_open);
+        assert!(app.find_query.is_empty());
+        assert!(app.find_matches.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -42,6 +42,11 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         .get(index)
         .map(|doc| app.breakpoints_for(&doc.path))
         .unwrap_or_default();
+    let find_ranges: Vec<(usize, usize)> = if app.find_open {
+        app.find_matches.iter().map(|m| (m.start, m.end)).collect()
+    } else {
+        Vec::new()
+    };
     let Some(doc) = app.documents.get_mut(index) else {
         empty_state(ui, "Нет открытых файлов");
         return;
@@ -59,6 +64,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         &diagnostics,
         &breakpoints,
         goto,
+        &find_ranges,
     );
     doc.caret_line = output.caret.0;
     doc.caret_column = output.caret.1;
@@ -68,6 +74,10 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     let changed = output.changed;
     if changed {
         doc.dirty = true;
+    }
+    if changed && app.find_open {
+        // Keep highlights and replace ranges in sync with typed text.
+        app.refresh_matches();
     }
     app.set_editor_caret(output.caret_index, output.caret_screen);
     if changed {
@@ -129,6 +139,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
                 &[],
                 &[],
                 goto,
+                &[],
             );
             doc.caret_line = output.caret.0;
             doc.caret_column = output.caret.1;
@@ -522,6 +533,7 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
             &[],
             &[],
             goto,
+            &[],
         );
         doc.caret_line = output.caret.0;
         doc.caret_column = output.caret.1;
