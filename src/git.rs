@@ -74,6 +74,9 @@ fn parse_status(text: &str) -> Vec<GitEntry> {
     for line in text.lines() {
         // Shortest valid row is `XY p`; the prefix is ASCII, so byte
         // slicing is safe even for non-ASCII paths.
+        if line.len() < 4 {
+            continue;
+        }
         let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
             continue;
         };

@@ -1418,10 +1418,16 @@ pub fn git_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
 
             if app.git_repo.is_none() {
                 ui.add_space(8.0);
+                // "git не найден" lives in git_error; without it the panel
+                // falls back to the honest "not a repository" message.
                 ui.label(
-                    egui::RichText::new("Проект не является Git-репозиторием")
-                        .font(golos_medium(12.0))
-                        .color(QUIET),
+                    egui::RichText::new(
+                        app.git_error
+                            .as_deref()
+                            .unwrap_or("Проект не является Git-репозиторием"),
+                    )
+                    .font(golos_medium(12.0))
+                    .color(QUIET),
                 );
                 return;
             }
