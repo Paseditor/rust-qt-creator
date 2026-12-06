@@ -1259,6 +1259,10 @@ impl FrameApp {
         {
             self.hover_cell = Some((key, line, column, pos, Instant::now()));
             self.hover_text = None;
+            // Re-arm: a stale in-flight request for the old cell must not
+            // block a new request when returning to a cell or after a
+            // null response.
+            self.hover_sent = None;
         }
         let due = self
             .hover_cell

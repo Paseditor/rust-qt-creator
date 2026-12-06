@@ -398,9 +398,12 @@ pub fn code_editor(
                     (out.response.changed(), caret)
                 })
                 .inner;
+            // Hit-test against the visible viewport, not the full scroll
+            // content rect, so hover never fires over adjacent panels.
+            let visible = edit_rect.intersect(ui.clip_rect());
             let pointer = ui
                 .input(|i| i.pointer.hover_pos())
-                .filter(|pos| edit_rect.contains(*pos) && !ui.input(|i| i.pointer.any_down()))
+                .filter(|pos| visible.contains(*pos) && !ui.input(|i| i.pointer.any_down()))
                 .map(|pos| {
                     let line = line_at(rect.top(), pos.y).min(line_count);
                     let line_len = text
