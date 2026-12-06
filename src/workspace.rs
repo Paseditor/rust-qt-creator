@@ -1566,7 +1566,10 @@ pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
     } else {
         // ScrollArea shrinks to its content (≤160), so the measured rect
         // gives the exact space the list took.
-        let area = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 160.0));
+        let area = Rect::from_min_size(
+            Pos2::new(r.left() + pad, y),
+            Vec2::new(r.width() - pad * 2.0, 160.0),
+        );
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
         let scroll = egui::ScrollArea::vertical()
             .id_salt("debug-variables")

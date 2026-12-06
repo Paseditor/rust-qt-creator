@@ -1145,6 +1145,7 @@ impl FrameApp {
     pub fn debug_evaluate(&mut self) {
         let expression = self.watch_expr.trim().to_owned();
         if expression.is_empty() {
+            self.watch_result = None;
             return;
         }
         let Some(session) = &mut self.debug else {

@@ -148,10 +148,12 @@ impl GdbSession {
         }
         if let Some(record) = line.strip_prefix("^done") {
             let record = record.trim_start_matches(',');
-            if record.contains("variables=[") {
-                self.variables = parse_variables(record);
-            } else if let Some(value) = record.strip_prefix("value=") {
+            // Only evaluate responses start with `value=`; a string value
+            // may itself contain `variables=[`, so test this one first.
+            if let Some(value) = record.strip_prefix("value=") {
                 self.evaluated = Some(mi_string(value));
+            } else if record.contains("variables=[") {
+                self.variables = parse_variables(record);
             } else if record.contains("stack=[") {
                 self.frames = parse_stack(record);
             } else if record.contains("bkpt={") {
@@ -253,8 +255,10 @@ impl GdbSession {
 
     pub fn evaluate(&mut self, expression: &str) {
         let expression = expression.trim();
+        // Drop the previous answer first: until the new one arrives, a stale
+        // value must not be re-mirrored into the watch display.
+        self.evaluated = None;
         if expression.is_empty() {
-            self.evaluated = None;
             return;
         }
         self.send(&format!(
@@ -628,6 +632,42 @@ mod tests {
         let value = line.strip_prefix("^done,value=").unwrap();
         assert_eq!(mi_string(value), "42");
         assert_eq!(mi_string(r#""a\"b\n""#), "a\"b\n");
+    }
+
+    #[test]
+    fn routes_value_before_variables_marker() {
+        // handle_line needs a session; a dummy process satisfies the fields.
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dummy process");
+        let mut session = GdbSession {
+            stdin: child.stdin.take().expect("stdin"),
+            child,
+            rx: mpsc::channel().1,
+            err_rx: mpsc::channel().1,
+            state: DebugState::Paused,
+            frames: Vec::new(),
+            breakpoints: Vec::new(),
+            variables: vec![Variable {
+                name: "argc".to_owned(),
+                value: "1".to_owned(),
+            }],
+            evaluated: None,
+            output: Vec::new(),
+            status: String::new(),
+        };
+        // A value string that merely mentions "variables=[" must not wipe
+        // the real variables list.
+        session.handle_line(r#"^done,value="foo variables=[1,2] bar""#);
+        assert_eq!(session.variables.len(), 1);
+        assert_eq!(session.evaluated.as_deref(), Some("foo variables=[1,2] bar"));
+        session.handle_line(r#"^done,variables=[{name="x",value="1"}]"#);
+        assert_eq!(session.variables.len(), 1);
+        assert_eq!(session.variables[0].name, "x");
     }
 
     #[test]
