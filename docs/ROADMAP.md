@@ -54,7 +54,9 @@
     «Выйти», «Стоп», статус сессии;
   - [x] стек вызовов `-stack-list-frames`, переход к кадру в исходник;
   - [x] «Отладка» в шапке, вывод `gdb` в консоль;
-  - [ ] проверка на `D:\Projects\GNSS_Software`.
+  - [x] проверка на `D:\Projects\GNSS_Software`: breakpoint в
+    `src/Core/main.cpp`, останов `breakpoint-hit`, стек `qMain` →
+    `WinMain`, переход к кадру обновляет строку в редакторе.
 
 ## Известные ограничения
 
