@@ -122,7 +122,11 @@ fn walk(
             let skip = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .map(|name| SKIPPED_DIRS.contains(&name))
+                .map(|name| {
+                    SKIPPED_DIRS
+                        .iter()
+                        .any(|dir| name.eq_ignore_ascii_case(dir))
+                })
                 .unwrap_or(false);
             if !skip {
                 walk(&path, depth + 1, query, running, out);

@@ -160,6 +160,7 @@ pub struct FrameApp {
     pub search_open: bool,
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
+    pub search_status: Option<String>,
     pub search_job: Option<SearchJob>,
     search_focus: bool,
     pub quick_open: Option<QuickOpenState>,
@@ -256,6 +257,7 @@ impl FrameApp {
             search_open: false,
             search_query: String::new(),
             search_results: Vec::new(),
+            search_status: None,
             search_job: None,
             search_focus: false,
             quick_open: None,
@@ -1409,6 +1411,7 @@ impl FrameApp {
             return;
         };
         self.stop_project_search();
+        self.search_status = Some("Поиск…".to_owned());
         self.search_job = Some(SearchJob::start(root, query));
     }
 
@@ -1421,9 +1424,12 @@ impl FrameApp {
         if running {
             ctx.request_repaint_after(Duration::from_millis(150));
         } else {
-            let count = self.search_results.len();
             self.search_job = None;
-            self.message(format!("Поиск: {count} совпадений."));
+            let n = self.search_results.len();
+            self.search_status = Some(match n {
+                1 => "1 совпадение".to_owned(),
+                _ => format!("{n} совпадений"),
+            });
         }
     }
 
@@ -1432,6 +1438,7 @@ impl FrameApp {
         // threads never leak across searches or projects.
         self.search_job = None;
         self.search_results.clear();
+        self.search_status = None;
     }
 
     pub fn open_quick(&mut self, mode: QuickMode) {
@@ -1479,6 +1486,11 @@ impl FrameApp {
                     return;
                 }
                 if query != self.quick_sent {
+                    // New query: drop the old rows first, so a misspelled
+                    // query shows an empty list instead of the previous
+                    // query's symbols.
+                    quick.items.clear();
+                    quick.index = 0;
                     let requested = self
                         .lsp
                         .as_mut()
@@ -1556,18 +1568,7 @@ impl FrameApp {
             self.search_focus = true;
         }
 
-        let running = self
-            .search_job
-            .as_ref()
-            .map(|job| job.is_running())
-            .unwrap_or(false);
-        let status = if running {
-            "Поиск…".to_owned()
-        } else if self.search_results.is_empty() {
-            String::new()
-        } else {
-            format!("{} совпадений", self.search_results.len())
-        };
+        let status = self.search_status.clone().unwrap_or_default();
         if !status.is_empty() {
             ui.label(
                 egui::RichText::new(status)
@@ -2969,6 +2970,27 @@ mod tests {
         assert!(quick.items.is_empty());
         assert_eq!(quick.index, 0);
         assert!(app.quick_sent.is_empty());
+    }
+
+    #[test]
+    fn new_symbol_query_clears_stale_items() {
+        let mut app = FrameApp::new();
+        app.screen = Screen::Project;
+        app.open_quick(QuickMode::Symbols);
+        let quick = app.quick_open.as_mut().unwrap();
+        quick.items = vec![QuickItem {
+            label: "old".to_owned(),
+            path: PathBuf::from("old.cpp"),
+            line: 1,
+            column: 1,
+            detail: String::new(),
+        }];
+        app.quick_sent = "old".to_owned();
+        app.refresh_quick(); // query is "new"
+
+        let quick = app.quick_open.as_ref().unwrap();
+        assert!(quick.items.is_empty());
+        assert_eq!(quick.index, 0);
     }
 
     #[test]
