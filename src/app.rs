@@ -37,6 +37,7 @@ pub enum BuildState {
 pub enum ConsoleTab {
     Build,
     Problems,
+    Errors,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,16 @@ impl BuildState {
             Self::Failed => "Ошибка",
         }
     }
+}
+
+/// One diagnostic parsed from GCC/MinGW build output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildProblem {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub error: bool,
+    pub message: String,
 }
 
 #[derive(Clone, Default)]
@@ -117,6 +128,7 @@ pub struct FrameApp {
     pub console: Vec<String>,
     pub console_visible: bool,
     pub console_tab: ConsoleTab,
+    pub build_problems: Vec<BuildProblem>,
     pub build_state: BuildState,
     pub build_job: Option<BuildJob>,
     pub run_child: Option<Child>,
@@ -212,6 +224,7 @@ impl FrameApp {
             console: Vec::new(),
             console_visible: false,
             console_tab: ConsoleTab::Build,
+            build_problems: Vec::new(),
             build_state: BuildState::Idle,
             build_job: None,
             run_child: None,
@@ -322,6 +335,7 @@ impl FrameApp {
                 self.screen = Screen::Project;
                 self.console.clear();
                 self.console_visible = false;
+                self.build_problems.clear();
                 self.build_state = BuildState::Idle;
                 self.start_error = None;
                 self.open_initial_file();
@@ -907,6 +921,7 @@ impl FrameApp {
         self.console.clear();
         self.console_visible = true;
         self.console_tab = ConsoleTab::Build;
+        self.build_problems.clear();
         self.build_state = BuildState::Building;
         self.build_job = Some(BuildJob::start(commands));
     }
@@ -2109,6 +2124,23 @@ impl FrameApp {
             BuildState::Success
         };
         self.build_job = None;
+        // Parse diagnostics once the full output is available, not per line
+        // during the build (paths only resolve against the final layout).
+        self.build_problems.clear();
+        if let Some(project) = self.project.as_ref() {
+            let root = project.root.clone();
+            let build_dir = project.build_dir.clone();
+            for line in &self.console {
+                if let Some(problem) = parse_build_line(line, &root, &build_dir) {
+                    if !self.build_problems.contains(&problem) {
+                        self.build_problems.push(problem);
+                        if self.build_problems.len() >= BUILD_PROBLEMS_CAP {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if self.build_state == BuildState::Success {
             if let Some(project) = &mut self.project {
                 project.run_target =
@@ -2159,12 +2191,84 @@ fn resolve_path(root: &Path, value: &str) -> PathBuf {
     }
 }
 
+/// Joins `rel` onto `base`, consuming `..` and `.` in memory instead of
+/// leaving them in the stored path.
+fn join_normalized(base: &Path, rel: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => out.push(component.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Parses `path:line:col: error|warning: message` (column optional) from
+/// GCC/MinGW output; anything else (make summaries, bare `error:` notes)
+/// yields None. Relative paths resolve against the project root, then the
+/// build dir; if neither exists the build-dir-relative path is kept
+/// best-effort (opening it will fail gracefully).
+pub fn parse_build_line(line: &str, root: &Path, build_dir: &Path) -> Option<BuildProblem> {
+    // Order matters: `: error:` never matches inside `: fatal error:`.
+    let (idx, marker, error) = [
+        (": error:", true),
+        (": fatal error:", true),
+        (": warning:", false),
+    ]
+    .into_iter()
+    .find_map(|(marker, error)| line.find(marker).map(|idx| (idx, marker, error)))?;
+    let loc = &line[..idx];
+    // Strip an optional ":column" — only when the token before it is also a
+    // number, so a Windows drive colon is never mistaken for a column.
+    let mut tail = loc;
+    let mut column = 0;
+    if let Some((rest, num)) = loc.rsplit_once(':') {
+        if let Ok(col) = num.parse::<usize>() {
+            let prev_numeric = rest
+                .rsplit_once(':')
+                .and_then(|(_, prev)| prev.parse::<usize>().ok())
+                .is_some();
+            if prev_numeric {
+                column = col;
+                tail = rest;
+            }
+        }
+    }
+    let (raw, line_no) = tail.rsplit_once(':')?;
+    let line_no = line_no.parse::<usize>().ok()?;
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        let from_root = join_normalized(root, &path);
+        if from_root.exists() {
+            from_root
+        } else {
+            join_normalized(build_dir, &path)
+        }
+    };
+    let message = line[idx + marker.len()..].trim().to_owned();
+    Some(BuildProblem {
+        path,
+        line: line_no,
+        column,
+        error,
+        message,
+    })
+}
 /// Rows painted in the completion popup; the selection never moves past
 /// them, so Enter can only accept an item the user actually saw.
 const COMPLETION_ROWS: usize = 12;
 
 /// Visible quick open rows; longer lists scroll.
 const QUICK_ROWS: usize = 12;
+
+/// Parsed build diagnostics kept for the Ошибки tab; older ones drop off.
+const BUILD_PROBLEMS_CAP: usize = 200;
 
 /// Word-chunk under the caret (char indices), stopping at punctuation.
 pub fn completion_prefix_range(text: &str, caret: usize) -> (usize, usize) {
@@ -2787,6 +2891,22 @@ impl eframe::App for FrameApp {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parses_gcc_build_errors() {
+        let root = Path::new(r"D:\p");
+        let b = Path::new(r"D:\p\build");
+        let e = parse_build_line(r"..\..\src\main.cpp:10:5: error: expected ';'", root, b).unwrap();
+        assert_eq!(e.line, 10);
+        assert_eq!(e.column, 5);
+        assert!(e.error);
+        assert!(e.path.ends_with("main.cpp"));
+        let fatal = parse_build_line(r"..\..\src\main.cpp:3:10: fatal error: qapp.h: No such file", root, b).unwrap();
+        assert!(fatal.error);
+        assert_eq!(fatal.line, 3);
+        assert_eq!(fatal.message, "qapp.h: No such file");
+        assert!(parse_build_line("make: *** [all] Error 1", root, b).is_none());
+    }
 
     #[test]
     fn completion_prefix_stops_at_punctuation() {

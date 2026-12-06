@@ -1120,6 +1120,7 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
     );
 
     let problem_count = app.problems().len();
+    let error_count = app.build_problems.len();
     let tabs = [
         (ConsoleTab::Build, "Сборка".to_owned()),
         (
@@ -1128,6 +1129,14 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
                 format!("Проблемы {problem_count}")
             } else {
                 "Проблемы".to_owned()
+            },
+        ),
+        (
+            ConsoleTab::Errors,
+            if error_count > 0 {
+                format!("Ошибки {error_count}")
+            } else {
+                "Ошибки".to_owned()
             },
         ),
     ];
@@ -1210,6 +1219,10 @@ pub fn console(app: &mut FrameApp, ui: &mut egui::Ui) {
 
     if app.console_tab == ConsoleTab::Problems {
         problems(app, ui);
+        return;
+    }
+    if app.console_tab == ConsoleTab::Errors {
+        build_errors(app, ui);
         return;
     }
 
@@ -1302,6 +1315,67 @@ fn problems(app: &mut FrameApp, ui: &mut egui::Ui) {
         app.open_file(path);
         if let Some(doc) = app.documents.get_mut(app.active_doc) {
             doc.goto_line = Some(line);
+        }
+    }
+}
+
+fn build_errors(app: &mut FrameApp, ui: &mut egui::Ui) {
+    let problems = app.build_problems.clone();
+    if problems.is_empty() {
+        ui.label(
+            egui::RichText::new("Ошибок нет")
+                .font(mono(11.0))
+                .color(QUIET),
+        );
+        return;
+    }
+    let root = app.project.as_ref().map(|project| project.root.clone());
+    let mut jump = None;
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    for (index, problem) in problems.iter().enumerate() {
+        let relative = root
+            .as_ref()
+            .and_then(|root| problem.path.strip_prefix(root).ok())
+            .unwrap_or(&problem.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let color = if problem.error { ERROR } else { AMBER };
+        let text = format!(
+            "{}:{}:{}  {}",
+            relative,
+            problem.line,
+            problem.column.max(1),
+            problem.message
+        );
+        let (row, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 18.0),
+            Sense::hover(),
+        );
+        let response = ui.interact(
+            row,
+            ui.make_persistent_id(("build-error", index)),
+            Sense::click(),
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().rect_filled(row, 0, SELECT);
+        }
+        ui.painter().text(
+            Pos2::new(row.left() + 4.0, row.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            mono(11.0),
+            if response.hovered() { TEXT } else { color },
+        );
+        if response.clicked() {
+            jump = Some((problem.path.clone(), problem.line, problem.column));
+        }
+    }
+    if let Some((path, line, column)) = jump {
+        app.open_file(path);
+        if let Some(doc) = app.documents.get_mut(app.active_doc) {
+            doc.goto_line = Some(line);
+            doc.goto_column = Some(column);
         }
     }
 }
