@@ -9,6 +9,7 @@ use eframe::egui;
 use crate::build::{BuildJob, PreviewJob};
 use crate::debug::{self, DebugState, DebugStep};
 use crate::designer::{self, Hit, LayoutKind, UiDesigner, WidgetKind};
+use crate::editor;
 use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
@@ -136,6 +137,13 @@ pub struct FrameApp {
     pub designer_gesture: Option<DesignerGesture>,
     pub designer_gesture_geom: Option<(i32, i32, i32, i32)>,
     pub lsp: Option<LspClient>,
+    pub completion_items: Vec<lsp::CompletionItem>,
+    pub completion_open: bool,
+    pub completion_index: usize,
+    pub completion_pos: Option<egui::Pos2>,
+    completion_anchor: Option<usize>,
+    last_caret_index: Option<usize>,
+    last_caret_screen: Option<egui::Pos2>,
     pub debug: Option<debug::GdbSession>,
     pub debug_visible: bool,
     pub debug_frames: Vec<debug::Frame>,
@@ -208,6 +216,13 @@ impl FrameApp {
             designer_gesture: None,
             designer_gesture_geom: None,
             lsp: None,
+            completion_items: Vec::new(),
+            completion_open: false,
+            completion_index: 0,
+            completion_pos: None,
+            completion_anchor: None,
+            last_caret_index: None,
+            last_caret_screen: None,
             debug: None,
             debug_visible: false,
             debug_frames: Vec::new(),
@@ -1133,6 +1148,12 @@ impl FrameApp {
         if let Some(text) = lsp.take_hover() {
             self.hover_text = self.hover_cell.as_ref().map(|cell| (text, cell.3));
         }
+        let items = lsp.take_completions();
+        if !items.is_empty() {
+            self.completion_items = items;
+            self.completion_open = true;
+            self.completion_index = 0;
+        }
         if let Some(loc) = definitions.first() {
             self.open_file(loc.path.clone());
             let key = lsp::path_key(&loc.path);
@@ -1239,6 +1260,78 @@ impl FrameApp {
             .as_mut()
             .map(|lsp| lsp.request_definition(&doc.path, doc.caret_line, doc.caret_column))
             .unwrap_or(false)
+    }
+
+    pub fn set_editor_caret(&mut self, index: Option<usize>, screen: Option<egui::Pos2>) {
+        self.last_caret_index = index;
+        self.last_caret_screen = screen;
+    }
+
+    pub fn close_completion(&mut self) {
+        self.completion_open = false;
+        self.completion_items.clear();
+        self.completion_index = 0;
+        self.completion_anchor = None;
+    }
+
+    pub fn request_completion(&mut self) -> bool {
+        let Some(doc) = self.documents.get(self.active_doc) else {
+            return false;
+        };
+        if !matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+            return false;
+        }
+        self.completion_pos = self.last_caret_screen;
+        self.completion_anchor = self.last_caret_index;
+        self.completion_open = false;
+        self.lsp
+            .as_mut()
+            .map(|lsp| lsp.request_completion(&doc.path, doc.caret_line, doc.caret_column))
+            .unwrap_or(false)
+    }
+
+    pub fn accept_completion(&mut self) {
+        let Some(item) = self.completion_items.get(self.completion_index).cloned() else {
+            self.close_completion();
+            return;
+        };
+        let caret = self.completion_anchor.or(self.last_caret_index);
+        self.close_completion();
+        let Some(doc) = self.documents.get_mut(self.active_doc) else {
+            return;
+        };
+        if !matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+            return;
+        }
+        // Never insert at a guessed position: without a captured caret the
+        // document may have changed since the request.
+        let Some(caret) = caret else {
+            return;
+        };
+        let (start, end) = completion_prefix_range(&doc.text, caret);
+        let insert = if item.insert_text.is_empty() {
+            item.label.clone()
+        } else {
+            item.insert_text.clone()
+        };
+        let byte_start = doc
+            .text
+            .char_indices()
+            .nth(start)
+            .map(|(i, _)| i)
+            .unwrap_or(doc.text.len());
+        let byte_end = doc
+            .text
+            .char_indices()
+            .nth(end)
+            .map(|(i, _)| i)
+            .unwrap_or(doc.text.len());
+        doc.text.replace_range(byte_start..byte_end, &insert);
+        doc.dirty = true;
+        let new_index = start + insert.chars().count();
+        let (line, column) = editor::line_column(&doc.text, new_index);
+        doc.goto_line = Some(line);
+        doc.goto_column = Some(column);
     }
 
     /// Debounced hover: remember the cell under the pointer and only ask
@@ -1655,6 +1748,22 @@ fn resolve_path(root: &Path, value: &str) -> PathBuf {
     }
 }
 
+/// Word-chunk under the caret (char indices), stopping at punctuation.
+pub fn completion_prefix_range(text: &str, caret: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let end = caret.min(chars.len());
+    let mut start = end;
+    while start > 0 {
+        let ch = chars[start - 1];
+        if ch.is_alphanumeric() || ch == '_' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
 fn preferred_file(project: &Project, mode: Mode) -> Option<PathBuf> {
     let candidates: &[&str] = match mode {
         Mode::Cpp => &["src/Core/main.cpp", "src/main.cpp", "main.cpp"],
@@ -1738,6 +1847,45 @@ impl eframe::App for FrameApp {
         }
         if ui.input(|i| i.key_pressed(egui::Key::F12)) {
             self.request_definition();
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
+            self.request_completion();
+        }
+        if self.completion_open {
+            // Handle popup keys before painting anything else, so the editor
+            // never sees Enter/Tab/Esc/Up/Down while the popup is open.
+            let mut close = false;
+            let mut accept = false;
+            let mut step = 0i32;
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    close = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    step = 1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    step = -1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                {
+                    accept = true;
+                }
+            });
+            if close {
+                self.close_completion();
+            }
+            if step != 0 {
+                let count = self.completion_items.len();
+                if count > 0 {
+                    let current = self.completion_index.min(count - 1) as i32;
+                    self.completion_index = (current + step).clamp(0, count as i32 - 1) as usize;
+                }
+            }
+            if accept {
+                self.accept_completion();
+            }
         }
         if self.screen == Screen::Project
             && self.mode == Mode::Widgets
@@ -1851,6 +1999,43 @@ impl eframe::App for FrameApp {
 
         self.sync_preview_embed(frame, ui.ctx());
 
+        if self.completion_open && !self.completion_items.is_empty() {
+            if let Some(pos) = self.completion_pos {
+                let mut picked: Option<usize> = None;
+                egui::Area::new(egui::Id::unique("lsp-completion"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos + egui::vec2(0.0, 20.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(320.0);
+                            for (index, item) in
+                                self.completion_items.iter().enumerate().take(12)
+                            {
+                                let selected =
+                                    index == self.completion_index
+                                        .min(self.completion_items.len().saturating_sub(1));
+                                let text = if item.detail.is_empty() {
+                                    item.label.clone()
+                                } else {
+                                    format!("{}  {}", item.label, item.detail)
+                                };
+                                let response = ui.selectable_label(
+                                    selected,
+                                    egui::RichText::new(text).font(crate::theme::mono(11.0)),
+                                );
+                                if response.clicked() {
+                                    picked = Some(index);
+                                }
+                            }
+                        });
+                    });
+                if let Some(index) = picked {
+                    self.completion_index = index;
+                    self.accept_completion();
+                }
+            }
+        }
+
         if let Some((text, pos)) = &self.hover_text {
             let area = egui::Area::new(egui::Id::unique("lsp-hover"))
                 .order(egui::Order::Tooltip)
@@ -1881,6 +2066,14 @@ impl eframe::App for FrameApp {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn completion_prefix_stops_at_punctuation() {
+        assert_eq!(completion_prefix_range("QGui", 4), (0, 4));
+        assert_eq!(completion_prefix_range("foo(QGui", 8), (4, 8));
+        assert_eq!(completion_prefix_range("a.bar", 5), (2, 5));
+        assert_eq!(completion_prefix_range("abc", 0), (0, 0));
+    }
 
     #[test]
     fn save_writes_active_document() {

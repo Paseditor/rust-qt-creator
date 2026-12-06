@@ -65,8 +65,13 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     doc.goto_line = None;
     doc.goto_column = None;
     let path = doc.path.clone();
-    if output.changed {
+    let changed = output.changed;
+    if changed {
         doc.dirty = true;
+    }
+    app.set_editor_caret(output.caret_index, output.caret_screen);
+    if changed {
+        app.close_completion();
     }
     if breakable {
         if let Some(line) = output.gutter_line {

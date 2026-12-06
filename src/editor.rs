@@ -14,6 +14,8 @@ pub struct EditorOutput {
     pub changed: bool,
     pub gutter_line: Option<usize>,
     pub caret: (usize, usize),
+    pub caret_index: Option<usize>,
+    pub caret_screen: Option<egui::Pos2>,
     pub pointer: Option<(usize, usize, egui::Pos2)>,
 }
 
@@ -338,7 +340,7 @@ pub fn code_editor(
                 egui::vec2(width - TEXT_LEFT, height),
             );
             let visible_rows = (height / LINE_HEIGHT).ceil().max(1.0) as usize + 1;
-            let (changed, caret) = ui
+            let (changed, caret, caret_index) = ui
                 .scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
                     ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
                     let font: FontId = theme::mono(13.0);
@@ -359,12 +361,14 @@ pub fn code_editor(
                         .show(ui);
                     let mut out = out;
                     let mut caret = (*caret_line, 1);
+                    let mut caret_index = None;
                     if let Some(range) = out.cursor_range {
                         if goto.is_none() {
                             let idx = range.primary.index.0;
                             let (line, column) = line_column(text, idx);
                             *caret_line = line;
                             caret = (line, column);
+                            caret_index = Some(idx);
                         }
                     }
                     if let Some((line, column)) = goto {
@@ -391,11 +395,12 @@ pub fn code_editor(
                         out.response.request_focus();
                         *caret_line = line;
                         caret = (line, column);
+                        caret_index = Some(index);
                     }
                     if !diagnostics.is_empty() {
                         draw_diagnostics(ui, edit_rect, text, diagnostics);
                     }
-                    (out.response.changed(), caret)
+                    (out.response.changed(), caret, caret_index)
                 })
                 .inner;
             // Hit-test against the visible viewport, not the full scroll
@@ -421,10 +426,22 @@ pub fn code_editor(
                         .clamp(1, line_len + 1);
                     (line, column, pos)
                 });
+            let char_width = ui
+                .painter()
+                .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
+                .size()
+                .x
+                .max(1.0);
+            let caret_screen = Some(Pos2::new(
+                edit_rect.left() + (caret.1 - 1) as f32 * char_width,
+                rect.top() + (caret.0 - 1) as f32 * LINE_HEIGHT + LINE_HEIGHT,
+            ));
             EditorOutput {
                 changed,
                 gutter_line,
                 caret,
+                caret_index,
+                caret_screen,
                 pointer,
             }
         })

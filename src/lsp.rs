@@ -209,8 +209,6 @@ impl LspClient {
         self.hover.take()
     }
 
-    // Used by the completion popup in Task 2; drop the allow once wired.
-    #[allow(dead_code)]
     pub fn request_completion(&mut self, path: &Path, line: usize, column: usize) -> bool {
         self.request(
             RequestKind::Completion,
@@ -225,7 +223,6 @@ impl LspClient {
         )
     }
 
-    #[allow(dead_code)]
     pub fn take_completions(&mut self) -> Vec<CompletionItem> {
         std::mem::take(&mut self.completions)
     }
