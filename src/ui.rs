@@ -977,6 +977,7 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
 
     if let Some(i) = clicked {
+        app.close_completion();
         app.active_doc = i;
         if let Some(doc) = app.documents.get(i) {
             app.mode = doc.kind.mode();

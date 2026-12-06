@@ -403,6 +403,12 @@ pub fn code_editor(
                     (out.response.changed(), caret, caret_index)
                 })
                 .inner;
+            let char_width = ui
+                .painter()
+                .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
+                .size()
+                .x
+                .max(1.0);
             // Hit-test against the visible viewport, not the full scroll
             // content rect, so hover never fires over adjacent panels.
             let visible = edit_rect.intersect(ui.clip_rect());
@@ -416,22 +422,10 @@ pub fn code_editor(
                         .nth(line.saturating_sub(1))
                         .map(|part| part.chars().count())
                         .unwrap_or(0);
-                    let char_width = ui
-                        .painter()
-                        .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
-                        .size()
-                        .x
-                        .max(1.0);
                     let column = (((pos.x - edit_rect.left()) / char_width).floor() as usize + 1)
                         .clamp(1, line_len + 1);
                     (line, column, pos)
                 });
-            let char_width = ui
-                .painter()
-                .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
-                .size()
-                .x
-                .max(1.0);
             let caret_screen = Some(Pos2::new(
                 edit_rect.left() + (caret.1 - 1) as f32 * char_width,
                 rect.top() + (caret.0 - 1) as f32 * LINE_HEIGHT + LINE_HEIGHT,

@@ -949,6 +949,19 @@ mod tests {
         let items = parse_completion(&array);
         assert_eq!(items[0].insert_text, "foo()");
         assert!(parse_completion(&Value::Null).is_empty());
+
+        let both = json!([{
+            "label": "x",
+            "insertText": "wrong",
+            "textEdit": { "newText": "right" }
+        }]);
+        assert_eq!(parse_completion(&both)[0].insert_text, "right");
+
+        let empty_label = json!([{ "label": "", "insertText": "y" }, { "label": "ok" }]);
+        assert_eq!(parse_completion(&empty_label).len(), 1);
+
+        let many: Vec<Value> = (0..205).map(|i| json!({ "label": format!("n{i}") })).collect();
+        assert_eq!(parse_completion(&Value::Array(many)).len(), 200);
     }
 
     #[test]

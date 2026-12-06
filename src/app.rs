@@ -398,6 +398,7 @@ impl FrameApp {
         if index >= self.documents.len() {
             return;
         }
+        self.close_completion();
         let path = self.documents[index].path.clone();
         if let Some(lsp) = &mut self.lsp {
             lsp.close_document(&path);
@@ -1130,6 +1131,7 @@ impl FrameApp {
 
     fn stop_lsp(&mut self) {
         self.lsp = None;
+        self.close_completion();
         self.hover_cell = None;
         self.hover_text = None;
         self.hover_sent = None;
@@ -1270,6 +1272,10 @@ impl FrameApp {
     }
 
     pub fn set_editor_caret(&mut self, index: Option<usize>, screen: Option<egui::Pos2>) {
+        // The caret moved or the editor lost focus: the anchor is stale.
+        if self.completion_open && (index.is_none() || self.completion_anchor != index) {
+            self.close_completion();
+        }
         self.last_caret_index = index;
         self.last_caret_screen = screen;
     }
@@ -1281,6 +1287,7 @@ impl FrameApp {
         self.completion_anchor = None;
         self.completion_path = None;
         self.completion_pending = false;
+        self.completion_pos = None;
     }
 
     pub fn request_completion(&mut self) -> bool {
@@ -1773,6 +1780,10 @@ fn resolve_path(root: &Path, value: &str) -> PathBuf {
     }
 }
 
+/// Rows painted in the completion popup; the selection never moves past
+/// them, so Enter can only accept an item the user actually saw.
+const COMPLETION_ROWS: usize = 12;
+
 /// Word-chunk under the caret (char indices), stopping at punctuation.
 pub fn completion_prefix_range(text: &str, caret: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
@@ -1876,41 +1887,48 @@ impl eframe::App for FrameApp {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
             self.request_completion();
         }
-        if self.completion_open {
-            // Handle popup keys before painting anything else, so the editor
-            // never sees Enter/Tab/Esc/Up/Down while the popup is open.
-            let mut close = false;
-            let mut accept = false;
-            let mut step = 0i32;
+        // Focus left the editor: nothing keeps the anchor valid.
+        if self.completion_open && self.last_caret_index.is_none() {
+            self.close_completion();
+        }
+        // Handle popup keys before painting anything else, so the editor
+        // never sees Enter/Tab/Esc/Up/Down while the popup is open. Esc
+        // also cancels an in-flight request before the popup is visible.
+        let mut close = false;
+        let mut accept = false;
+        let mut step = 0i32;
+        if self.completion_open || self.completion_pending {
             ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                     close = true;
                 }
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                    step = 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                    step = -1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                {
-                    accept = true;
+                if self.completion_open {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        step = 1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        step = -1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                    {
+                        accept = true;
+                    }
                 }
             });
-            if close {
-                self.close_completion();
+        }
+        if close {
+            self.close_completion();
+        }
+        if step != 0 {
+            let count = self.completion_items.len().min(COMPLETION_ROWS);
+            if count > 0 {
+                let current = self.completion_index.min(count - 1) as i32;
+                self.completion_index = (current + step).clamp(0, count as i32 - 1) as usize;
             }
-            if step != 0 {
-                let count = self.completion_items.len();
-                if count > 0 {
-                    let current = self.completion_index.min(count - 1) as i32;
-                    self.completion_index = (current + step).clamp(0, count as i32 - 1) as usize;
-                }
-            }
-            if accept {
-                self.accept_completion();
-            }
+        }
+        if accept {
+            self.accept_completion();
         }
         if self.screen == Screen::Project
             && self.mode == Mode::Widgets
@@ -2033,12 +2051,13 @@ impl eframe::App for FrameApp {
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.set_min_width(320.0);
-                            for (index, item) in
-                                self.completion_items.iter().enumerate().take(12)
+                            for (index, item) in self
+                                .completion_items
+                                .iter()
+                                .enumerate()
+                                .take(COMPLETION_ROWS)
                             {
-                                let selected =
-                                    index == self.completion_index
-                                        .min(self.completion_items.len().saturating_sub(1));
+                                let selected = index == self.completion_index;
                                 let text = if item.detail.is_empty() {
                                     item.label.clone()
                                 } else {
@@ -2134,6 +2153,43 @@ mod tests {
 
         assert_eq!(app.documents[index_b].text, "int other() { 0; }\n");
         assert_eq!(app.documents[index_a].text, "int main() { QGui }\n");
+        assert!(!app.completion_open);
+        assert!(app.completion_items.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accept_completion_inserts_into_anchored_document() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-accept-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "QGui\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path.clone());
+        app.completion_items = vec![lsp::CompletionItem {
+            label: "QGuiApplication".to_owned(),
+            detail: String::new(),
+            insert_text: "QGuiApplication".to_owned(),
+        }];
+        app.completion_open = true;
+        app.completion_index = 0;
+        app.completion_anchor = Some(4);
+        app.completion_path = Some(path);
+        app.accept_completion();
+
+        let doc = &app.documents[app.active_doc];
+        assert_eq!(doc.text, "QGuiApplication\n");
+        assert_eq!(doc.goto_line, Some(1));
+        assert_eq!(doc.goto_column, Some(16));
+        assert!(doc.dirty);
         assert!(!app.completion_open);
         assert!(app.completion_items.is_empty());
         let _ = fs::remove_dir_all(dir);
