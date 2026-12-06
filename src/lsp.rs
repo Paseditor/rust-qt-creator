@@ -36,6 +36,7 @@ pub struct Location {
 
 enum RequestKind {
     Definition,
+    Hover,
 }
 
 struct OpenDoc {
@@ -57,6 +58,7 @@ pub struct LspClient {
     open: HashMap<String, OpenDoc>,
     pending: HashMap<i64, RequestKind>,
     definitions: Vec<Location>,
+    hover: Option<String>,
 }
 
 impl LspClient {
@@ -107,6 +109,7 @@ impl LspClient {
             open: HashMap::new(),
             pending: HashMap::new(),
             definitions: Vec::new(),
+            hover: None,
         };
         let id = client.request_id();
         client.initialize_id = Some(id);
@@ -178,6 +181,24 @@ impl LspClient {
         std::mem::take(&mut self.definitions)
     }
 
+    pub fn request_hover(&mut self, path: &Path, line: usize, column: usize) -> bool {
+        self.request(
+            RequestKind::Hover,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": file_uri(path) },
+                "position": {
+                    "line": line.saturating_sub(1),
+                    "character": column.saturating_sub(1)
+                }
+            }),
+        )
+    }
+
+    pub fn take_hover(&mut self) -> Option<String> {
+        self.hover.take()
+    }
+
     pub fn poll(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -219,6 +240,7 @@ impl LspClient {
         if let Some(kind) = self.pending.remove(&id) {
             match kind {
                 RequestKind::Definition => self.definitions = parse_definition(&value["result"]),
+                RequestKind::Hover => self.hover = parse_hover(&value["result"]),
             }
             return;
         }
@@ -436,6 +458,46 @@ fn parse_definition(result: &Value) -> Vec<Location> {
         });
     }
     list
+}
+
+/// Flatten an LSP hover result into plain tooltip text. `contents` may be a
+/// string, a `{value}` object (MarkupContent / MarkedString), or an array of
+/// those; code fences, bold markers and backticks are stripped, blank lines
+/// dropped.
+fn parse_hover(result: &Value) -> Option<String> {
+    let contents = &result["contents"];
+    let parts: Vec<String> = match contents {
+        Value::String(text) => vec![clean_hover(text)],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(clean_hover(text)),
+                Value::Object(_) => item.get("value").and_then(Value::as_str).map(clean_hover),
+                _ => None,
+            })
+            .collect(),
+        Value::Object(_) => vec![clean_hover(
+            contents.get("value").and_then(Value::as_str).unwrap_or_default(),
+        )],
+        _ => Vec::new(),
+    };
+    let text = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn clean_hover(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !(trimmed.is_empty() || trimmed.starts_with("```"))
+        })
+        .map(|line| line.replace("**", "").replace('`', "").trim().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn language_id(path: &Path) -> &'static str {
@@ -803,5 +865,15 @@ mod tests {
         assert_eq!((list[0].line, list[0].column), (5, 1));
 
         assert!(parse_definition(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parses_hover_markdown_and_array() {
+        let markdown = json!({ "contents": { "kind": "markdown", "value": "**int** `x`" } });
+        assert_eq!(parse_hover(&markdown).as_deref(), Some("int x"));
+
+        let array = json!({ "contents": ["first", { "kind": "plaintext", "value": "second" }] });
+        assert_eq!(parse_hover(&array).as_deref(), Some("first\nsecond"));
+        assert_eq!(parse_hover(&Value::Null), None);
     }
 }

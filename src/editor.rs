@@ -14,6 +14,7 @@ pub struct EditorOutput {
     pub changed: bool,
     pub gutter_line: Option<usize>,
     pub caret: (usize, usize),
+    pub pointer: Option<(usize, usize, egui::Pos2)>,
 }
 
 pub fn line_at(top: f32, y: f32) -> usize {
@@ -397,10 +398,31 @@ pub fn code_editor(
                     (out.response.changed(), caret)
                 })
                 .inner;
+            let pointer = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|pos| edit_rect.contains(*pos) && !ui.input(|i| i.pointer.any_down()))
+                .map(|pos| {
+                    let line = line_at(rect.top(), pos.y).min(line_count);
+                    let line_len = text
+                        .split('\n')
+                        .nth(line.saturating_sub(1))
+                        .map(|part| part.chars().count())
+                        .unwrap_or(0);
+                    let char_width = ui
+                        .painter()
+                        .layout_no_wrap("M".to_owned(), theme::mono(13.0), TEXT)
+                        .size()
+                        .x
+                        .max(1.0);
+                    let column = (((pos.x - edit_rect.left()) / char_width).floor() as usize + 1)
+                        .clamp(1, line_len + 1);
+                    (line, column, pos)
+                });
             EditorOutput {
                 changed,
                 gutter_line,
                 caret,
+                pointer,
             }
         })
         .inner

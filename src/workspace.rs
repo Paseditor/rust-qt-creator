@@ -64,6 +64,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     doc.caret_column = output.caret.1;
     doc.goto_line = None;
     doc.goto_column = None;
+    let path = doc.path.clone();
     if output.changed {
         doc.dirty = true;
     }
@@ -72,6 +73,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
             app.toggle_breakpoint(line);
         }
     }
+    app.update_hover(&path, output.pointer);
 }
 
 fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
@@ -109,6 +111,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
             return;
         };
         let lang = doc.kind.lang();
+        let path = doc.path.clone();
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
             let goto = doc
                 .goto_line
@@ -130,6 +133,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
                 doc.dirty = true;
             }
         });
+        app.update_hover(&path, None);
     }
     if show_preview {
         ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
@@ -518,9 +522,11 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         doc.caret_column = output.caret.1;
         doc.goto_line = None;
         doc.goto_column = None;
+        let path = doc.path.clone();
         if output.changed {
             doc.dirty = true;
         }
+        app.update_hover(&path, None);
     }
 }
 

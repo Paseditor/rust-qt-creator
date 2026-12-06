@@ -142,6 +142,9 @@ pub struct FrameApp {
     pub breakpoints: Vec<(PathBuf, usize)>,
     debug_output_seen: usize,
     pub start_error: Option<String>,
+    pub hover_text: Option<(String, egui::Pos2)>,
+    hover_cell: Option<(String, usize, usize, egui::Pos2, Instant)>,
+    hover_sent: Option<(String, usize, usize)>,
 }
 
 struct PreviewEmbed {
@@ -211,6 +214,9 @@ impl FrameApp {
             breakpoints: Vec::new(),
             debug_output_seen: 0,
             start_error: None,
+            hover_text: None,
+            hover_cell: None,
+            hover_sent: None,
         };
 
         if let Ok(value) = std::env::var("FRAME_OPEN_PROJECT") {
@@ -1103,6 +1109,9 @@ impl FrameApp {
 
     fn stop_lsp(&mut self) {
         self.lsp = None;
+        self.hover_cell = None;
+        self.hover_text = None;
+        self.hover_sent = None;
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
@@ -1120,6 +1129,9 @@ impl FrameApp {
         }
         if lsp.alive {
             ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        if let Some(text) = lsp.take_hover() {
+            self.hover_text = self.hover_cell.as_ref().map(|cell| (text, cell.3));
         }
         if let Some(loc) = definitions.first() {
             self.open_file(loc.path.clone());
@@ -1227,6 +1239,44 @@ impl FrameApp {
             .as_mut()
             .map(|lsp| lsp.request_definition(&doc.path, doc.caret_line, doc.caret_column))
             .unwrap_or(false)
+    }
+
+    /// Debounced hover: remember the cell under the pointer and only ask
+    /// clangd after it has rested ~350 ms. `None` clears everything.
+    pub fn update_hover(&mut self, path: &Path, pointer: Option<(usize, usize, egui::Pos2)>) {
+        let Some((line, column, pos)) = pointer else {
+            self.hover_cell = None;
+            self.hover_text = None;
+            self.hover_sent = None;
+            return;
+        };
+        let key = lsp::path_key(path);
+        if self
+            .hover_cell
+            .as_ref()
+            .map(|cell| (&cell.0, cell.1, cell.2))
+            != Some((&key, line, column))
+        {
+            self.hover_cell = Some((key, line, column, pos, Instant::now()));
+            self.hover_text = None;
+        }
+        let due = self
+            .hover_cell
+            .as_ref()
+            .filter(|cell| cell.4.elapsed() >= Duration::from_millis(350))
+            .map(|cell| (cell.0.clone(), cell.1, cell.2));
+        if let Some(cell) = due {
+            if self.hover_sent.as_ref() != Some(&cell) {
+                let requested = self
+                    .lsp
+                    .as_mut()
+                    .map(|lsp| lsp.request_hover(path, cell.1, cell.2))
+                    .unwrap_or(false);
+                if requested {
+                    self.hover_sent = Some(cell);
+                }
+            }
+        }
     }
 
     pub fn is_preview_running(&self) -> bool {
@@ -1796,6 +1846,23 @@ impl eframe::App for FrameApp {
         }
 
         self.sync_preview_embed(frame, ui.ctx());
+
+        if let Some((text, pos)) = &self.hover_text {
+            let area = egui::Area::new(egui::Id::unique("lsp-hover"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(*pos + egui::vec2(14.0, 18.0))
+                .interactable(false);
+            area.show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(crate::theme::mono(11.0))
+                            .color(crate::theme::TEXT),
+                    );
+                });
+            });
+        }
 
         if self.settings_open {
             ui::settings_window(self, ui.ctx());
