@@ -142,6 +142,8 @@ pub struct FrameApp {
     pub completion_index: usize,
     pub completion_pos: Option<egui::Pos2>,
     completion_anchor: Option<usize>,
+    completion_path: Option<PathBuf>,
+    completion_pending: bool,
     last_caret_index: Option<usize>,
     last_caret_screen: Option<egui::Pos2>,
     pub debug: Option<debug::GdbSession>,
@@ -221,6 +223,8 @@ impl FrameApp {
             completion_index: 0,
             completion_pos: None,
             completion_anchor: None,
+            completion_path: None,
+            completion_pending: false,
             last_caret_index: None,
             last_caret_screen: None,
             debug: None,
@@ -324,6 +328,7 @@ impl FrameApp {
     }
 
     pub fn open_file(&mut self, path: PathBuf) {
+        self.close_completion();
         if let Some(project) = &mut self.project {
             project.expand_to(&path);
         }
@@ -431,6 +436,7 @@ impl FrameApp {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
+        self.close_completion();
         self.mode = mode;
         if let Some(index) = self
             .documents
@@ -1149,10 +1155,11 @@ impl FrameApp {
             self.hover_text = self.hover_cell.as_ref().map(|cell| (text, cell.3));
         }
         let items = lsp.take_completions();
-        if !items.is_empty() {
+        if !items.is_empty() && self.completion_pending {
             self.completion_items = items;
             self.completion_open = true;
             self.completion_index = 0;
+            self.completion_pending = false;
         }
         if let Some(loc) = definitions.first() {
             self.open_file(loc.path.clone());
@@ -1272,6 +1279,8 @@ impl FrameApp {
         self.completion_items.clear();
         self.completion_index = 0;
         self.completion_anchor = None;
+        self.completion_path = None;
+        self.completion_pending = false;
     }
 
     pub fn request_completion(&mut self) -> bool {
@@ -1283,11 +1292,18 @@ impl FrameApp {
         }
         self.completion_pos = self.last_caret_screen;
         self.completion_anchor = self.last_caret_index;
+        self.completion_path = Some(doc.path.clone());
         self.completion_open = false;
-        self.lsp
+        self.completion_pending = true;
+        let requested = self
+            .lsp
             .as_mut()
             .map(|lsp| lsp.request_completion(&doc.path, doc.caret_line, doc.caret_column))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !requested {
+            self.close_completion();
+        }
+        requested
     }
 
     pub fn accept_completion(&mut self) {
@@ -1296,11 +1312,20 @@ impl FrameApp {
             return;
         };
         let caret = self.completion_anchor.or(self.last_caret_index);
+        let Some(path) = self.completion_path.clone() else {
+            self.close_completion();
+            return;
+        };
         self.close_completion();
         let Some(doc) = self.documents.get_mut(self.active_doc) else {
             return;
         };
         if !matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+            return;
+        }
+        // Defense in depth: the request was anchored to one document; never
+        // insert into whichever doc happens to be active now.
+        if lsp::path_key(&doc.path) != lsp::path_key(&path) {
             return;
         }
         // Never insert at a guessed position: without a captured caret the
@@ -2073,6 +2098,45 @@ mod tests {
         assert_eq!(completion_prefix_range("foo(QGui", 8), (4, 8));
         assert_eq!(completion_prefix_range("a.bar", 5), (2, 5));
         assert_eq!(completion_prefix_range("abc", 0), (0, 0));
+    }
+
+    #[test]
+    fn accept_completion_refuses_other_document() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-completion-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.cpp");
+        let b = dir.join("b.cpp");
+        fs::write(&a, "int main() { QGui }\n").unwrap();
+        fs::write(&b, "int other() { 0; }\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(a.clone());
+        app.open_file(b.clone());
+        let index_a = app.documents.iter().position(|d| d.path == a).unwrap();
+        let index_b = app.active_doc;
+        app.completion_items = vec![lsp::CompletionItem {
+            label: "QGuiApplication".to_owned(),
+            detail: String::new(),
+            insert_text: "QGuiApplication".to_owned(),
+        }];
+        app.completion_open = true;
+        app.completion_index = 0;
+        app.completion_anchor = Some(13);
+        app.completion_path = Some(a.clone());
+        app.accept_completion();
+
+        assert_eq!(app.documents[index_b].text, "int other() { 0; }\n");
+        assert_eq!(app.documents[index_a].text, "int main() { QGui }\n");
+        assert!(!app.completion_open);
+        assert!(app.completion_items.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
