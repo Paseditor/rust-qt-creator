@@ -19,6 +19,7 @@ pub struct Project {
     pub root: PathBuf,
     pub name: String,
     pub pro: Option<PathBuf>,
+    pub cmake: Option<PathBuf>,
     pub build_dir: PathBuf,
     pub run_target: Option<PathBuf>,
     pub tree: Vec<FileNode>,
@@ -42,18 +43,21 @@ impl Project {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "project".to_owned());
         let pro = find_pro(&root);
+        let cmake = find_cmake(&root);
         let mut count = 0;
         let tree = scan_dir(&root, 0, &mut count).unwrap_or_default();
         let build_dir = detect_build_dir(&root);
         let target = pro
             .as_ref()
             .and_then(|p| target_from_pro(p))
+            .or_else(|| cmake.as_ref().and_then(|c| target_from_cmake(c)))
             .unwrap_or_else(|| name.clone());
         let run_target = detect_run_target(&build_dir, &target);
         Ok(Self {
             root,
             name,
             pro,
+            cmake,
             build_dir,
             run_target,
             tree,
@@ -64,6 +68,7 @@ impl Project {
         self.pro
             .as_ref()
             .and_then(|p| target_from_pro(p))
+            .or_else(|| self.cmake.as_ref().and_then(|c| target_from_cmake(c)))
             .unwrap_or_else(|| self.name.clone())
     }
 
@@ -166,6 +171,30 @@ fn target_from_pro(pro: &Path) -> Option<String> {
         .map(|s| s.to_string_lossy().to_string())
 }
 
+pub fn find_cmake(root: &Path) -> Option<PathBuf> {
+    let path = root.join("CMakeLists.txt");
+    path.is_file().then_some(path)
+}
+
+pub fn target_from_cmake(cmake: &Path) -> Option<String> {
+    let text = fs::read_to_string(cmake).ok()?;
+    for line in text.lines() {
+        let Some(idx) = line.to_lowercase().find("project(") else {
+            continue;
+        };
+        let rest = &line[idx + "project(".len()..];
+        let token = rest
+            .split(|c: char| c.is_whitespace() || c == ')')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        if !token.is_empty() {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
 fn detect_build_dir(root: &Path) -> PathBuf {
     let build = root.join("build");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -215,7 +244,45 @@ pub fn detect_run_target(build_dir: &Path, target: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    None
+    // CMake layouts put exes anywhere under the build dir (Debug/, kit/, root).
+    let mut exes: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    collect_exes(build_dir, 0, &mut exes);
+    if let Some((_, path)) = exes
+        .iter()
+        .find(|(_, p)| p.file_stem().map(|s| s.eq_ignore_ascii_case(target)).unwrap_or(false))
+    {
+        return Some(path.clone());
+    }
+    exes.sort_by_key(|(t, _)| *t);
+    exes.last().map(|(_, p)| p.clone())
+}
+
+fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name();
+            if name == "CMakeFiles" || name == ".git" {
+                continue;
+            }
+            collect_exes(&path, depth + 1, out);
+        } else if path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            let modified = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            out.push((modified, path));
+        }
+    }
 }
 
 const SKIP: &[&str] = &[
@@ -396,5 +463,37 @@ mod tests {
         let p = Project::open(root.clone()).unwrap();
         assert_eq!(p.target_name(), "CiR");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_cmake_project_name() {
+        let dir = std::env::temp_dir().join(format!("frame-cmake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("CMakeLists.txt");
+        std::fs::write(&file, "cmake_minimum_required(VERSION 3.16)\nproject(MyApp LANGUAGES CXX)\n").unwrap();
+        assert_eq!(target_from_cmake(&file).as_deref(), Some("MyApp"));
+        assert_eq!(find_cmake(&dir), Some(file));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detects_cmake_run_target() {
+        let dir = std::env::temp_dir().join(format!("frame-cmake-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let build = dir.join("build");
+        fs::create_dir_all(build.join("CMakeFiles")).unwrap();
+        fs::create_dir_all(build.join("Debug")).unwrap();
+        fs::write(build.join("CMakeFiles/x.exe"), "stub").unwrap();
+        fs::write(build.join("Debug/App.exe"), "stub").unwrap();
+        let found = detect_run_target(&build, "App").unwrap();
+        assert!(found.ends_with("App.exe"), "got {}", found.display());
+        // Recursive fallback: no debug/release dirs, prefers <target>.exe, skips CMakeFiles.
+        let plain = dir.join("plain");
+        fs::create_dir_all(plain.join("CMakeFiles")).unwrap();
+        fs::write(plain.join("App.exe"), "stub").unwrap();
+        fs::write(plain.join("CMakeFiles/tool.exe"), "stub").unwrap();
+        assert_eq!(detect_run_target(&plain, "App"), Some(plain.join("App.exe")));
+        let _ = fs::remove_dir_all(dir);
     }
 }
