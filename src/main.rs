@@ -3,6 +3,7 @@ mod build;
 mod debug;
 mod designer;
 mod editor;
+mod git;
 mod lsp;
 mod model;
 mod project;

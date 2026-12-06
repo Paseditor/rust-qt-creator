@@ -10,6 +10,7 @@ use crate::build::{BuildJob, PreviewJob};
 use crate::debug::{self, DebugState, DebugStep};
 use crate::designer::{self, Hit, LayoutKind, UiDesigner, WidgetKind};
 use crate::editor;
+use crate::git::{self, GitEntry};
 use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
 use crate::project::{self, FileNode, Project};
@@ -184,6 +185,14 @@ pub struct FrameApp {
     pub hover_text: Option<(String, egui::Pos2)>,
     hover_cell: Option<(String, usize, usize, egui::Pos2, Instant)>,
     hover_sent: Option<(String, usize, usize)>,
+    pub git_open: bool,
+    pub git_repo: Option<PathBuf>,
+    pub git_branch: Option<String>,
+    pub git_entries: Vec<GitEntry>,
+    pub git_selected: Option<usize>,
+    pub git_diff: String,
+    pub git_message: String,
+    pub git_error: Option<String>,
 }
 
 struct PreviewEmbed {
@@ -281,6 +290,14 @@ impl FrameApp {
             hover_text: None,
             hover_cell: None,
             hover_sent: None,
+            git_open: false,
+            git_repo: None,
+            git_branch: None,
+            git_entries: Vec::new(),
+            git_selected: None,
+            git_diff: String::new(),
+            git_message: String::new(),
+            git_error: None,
         };
 
         if let Ok(value) = std::env::var("FRAME_OPEN_PROJECT") {
@@ -340,6 +357,14 @@ impl FrameApp {
                 self.build_problems.clear();
                 self.build_state = BuildState::Idle;
                 self.start_error = None;
+                self.git_repo = self.project.as_ref().and_then(|p| git::repo_root(&p.root));
+                self.git_branch = None;
+                self.git_entries.clear();
+                self.git_selected = None;
+                self.git_diff.clear();
+                self.git_message.clear();
+                self.git_error = None;
+                self.refresh_git();
                 self.open_initial_file();
                 self.start_lsp();
             }
@@ -1534,6 +1559,106 @@ impl FrameApp {
         self.quick_sent.clear();
     }
 
+    /// Re-reads branch and status; keeps the selected file selected and
+    /// reloads its diff, or drops a stale selection.
+    pub fn refresh_git(&mut self) {
+        let Some(repo) = self.git_repo.clone() else {
+            self.git_branch = None;
+            self.git_entries.clear();
+            self.git_selected = None;
+            self.git_diff.clear();
+            return;
+        };
+        self.git_branch = git::branch(&repo);
+        self.git_entries = git::status(&repo);
+        match self.git_selected {
+            Some(index) if index < self.git_entries.len() => self.git_diff_selected(),
+            _ => {
+                self.git_selected = None;
+                self.git_diff.clear();
+            }
+        }
+    }
+
+    pub fn open_git_panel(&mut self) {
+        self.git_open = true;
+        self.refresh_git();
+    }
+
+    pub fn git_stage_selected(&mut self) {
+        let Some(index) = self.git_selected else {
+            return;
+        };
+        let Some(path) = self.git_entries.get(index).map(|entry| entry.path.clone()) else {
+            return;
+        };
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        match git::stage(&repo, &path) {
+            Ok(()) => self.refresh_git(),
+            Err(err) => self.git_error = Some(err),
+        }
+    }
+
+    pub fn git_unstage_selected(&mut self) {
+        let Some(index) = self.git_selected else {
+            return;
+        };
+        let Some(path) = self.git_entries.get(index).map(|entry| entry.path.clone()) else {
+            return;
+        };
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        match git::unstage(&repo, &path) {
+            Ok(()) => self.refresh_git(),
+            Err(err) => self.git_error = Some(err),
+        }
+    }
+
+    /// Diff of the selected entry against HEAD; untracked files have no
+    /// HEAD version, so they show a placeholder instead of an empty diff.
+    pub fn git_diff_selected(&mut self) {
+        self.git_diff.clear();
+        let Some(index) = self.git_selected else {
+            return;
+        };
+        let Some(entry) = self.git_entries.get(index) else {
+            return;
+        };
+        if entry.code == "??" {
+            self.git_diff = "Новый файл".to_owned();
+            return;
+        }
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        let path = entry.path.clone();
+        match git::diff(&repo, &path) {
+            Ok(text) => self.git_diff = text,
+            Err(err) => self.git_error = Some(err),
+        }
+    }
+
+    pub fn git_commit(&mut self) {
+        let message = self.git_message.trim().to_owned();
+        if message.is_empty() {
+            return;
+        }
+        let Some(repo) = self.git_repo.clone() else {
+            return;
+        };
+        match git::commit(&repo, &message) {
+            Ok(_) => {
+                self.git_message.clear();
+                self.git_error = None;
+                self.refresh_git();
+            }
+            Err(err) => self.git_error = Some(err),
+        }
+    }
+
     fn search_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(
@@ -2414,6 +2539,15 @@ impl eframe::App for FrameApp {
             }
         }
         if ui
+            .input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::G))
+        {
+            if self.git_open {
+                self.git_open = false;
+            } else {
+                self.open_git_panel();
+            }
+        }
+        if ui
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::P))
         {
             self.open_quick(QuickMode::Files);
@@ -2667,6 +2801,21 @@ impl eframe::App for FrameApp {
                                 .inner_margin(egui::Margin::same(12)),
                         )
                         .show(ui, |ui| self.search_panel(ui));
+                }
+
+                if self.git_open {
+                    egui::Panel::right("git-panel")
+                        .default_size(340.0)
+                        .min_size(280.0)
+                        .max_size(480.0)
+                        .resizable(true)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::theme::RAIL)
+                                .inner_margin(egui::Margin::same(12)),
+                        )
+                        .show(ui, |ui| ui::git_panel(self, ui));
                 }
 
                 egui::CentralPanel::default()

@@ -449,44 +449,47 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
         "branch.svg",
         include_bytes!("../assets/icons/branch.svg"),
     );
-    let branch = if app
-        .project
-        .as_ref()
-        .map(|p| p.root.join(".git").exists())
-        .unwrap_or(false)
-    {
-        "main"
-    } else {
-        "—"
-    };
+    let branch_label = app.git_branch.clone().unwrap_or_else(|| "—".to_owned());
+    let branch_text = short_name(&branch_label, 24);
+    let branch_w = branch_text.chars().count() as f32 * 7.2;
+    let branch_rect = Rect::from_min_size(
+        Pos2::new(bar.left() + 8.0, cy - 15.0),
+        Vec2::new(34.0 + branch_w, 30.0),
+    );
+    let bresp = ui.interact(branch_rect, ui.scope_id().with("status-branch"), Sense::click());
+    if bresp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        p.rect_filled(branch_rect, CornerRadius::same(6), SELECT);
+    }
     p.text(
         Pos2::new(bar.left() + 30.0, cy),
         Align2::LEFT_CENTER,
-        branch,
+        &branch_text,
         mono(12.0),
-        QUIET,
+        if app.git_open { AMBER } else { QUIET },
     );
-    p.line_segment(
-        [
-            Pos2::new(bar.left() + 58.0, cy),
-            Pos2::new(bar.left() + 70.0, cy),
-        ],
-        Stroke::new(1.0, LINE),
-    );
+    if bresp.clicked() {
+        app.open_git_panel();
+    }
+
+    // Everything after the branch follows its width, so long branch names
+    // never overlap the build state.
+    let x = branch_rect.right() + 10.0;
+    p.line_segment([Pos2::new(x, cy), Pos2::new(x + 12.0, cy)], Stroke::new(1.0, LINE));
 
     if app.build_state == BuildState::Failed {
-        p.circle_filled(Pos2::new(bar.left() + 80.0, cy), 4.0, ERROR);
+        p.circle_filled(Pos2::new(x + 22.0, cy), 4.0, ERROR);
     } else {
         svg(
             ui,
-            Pos2::new(bar.left() + 80.0, cy),
+            Pos2::new(x + 22.0, cy),
             egui::vec2(13.0, 13.0),
             "check.svg",
             include_bytes!("../assets/icons/check.svg"),
         );
     }
     p.text(
-        Pos2::new(bar.left() + 92.0, cy),
+        Pos2::new(x + 34.0, cy),
         Align2::LEFT_CENTER,
         app.build_state.label(),
         mono(12.0),
@@ -498,11 +501,11 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
     );
 
     let console_btn = Rect::from_min_size(
-        Pos2::new(bar.left() + 170.0, cy - 11.0),
+        Pos2::new(x + 112.0, cy - 11.0),
         egui::vec2(62.0, 22.0),
     );
     let kit_btn = Rect::from_min_size(
-        Pos2::new(bar.left() + 240.0, cy - 11.0),
+        Pos2::new(x + 182.0, cy - 11.0),
         egui::vec2(72.0, 22.0),
     );
     for (rect, label, active) in [
@@ -541,7 +544,7 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
             state.to_owned()
         };
         let rect = Rect::from_min_size(
-            Pos2::new(bar.left() + 314.0, cy - 11.0),
+            Pos2::new(x + 256.0, cy - 11.0),
             Vec2::new(112.0, 22.0),
         );
         let resp = ui.interact(rect, ui.scope_id().with("status-problems"), Sense::click());
@@ -549,7 +552,7 @@ pub fn status_bar(app: &mut FrameApp, ui: &mut egui::Ui) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         p.text(
-            Pos2::new(bar.left() + 322.0, cy),
+            Pos2::new(x + 264.0, cy),
             Align2::LEFT_CENTER,
             &label,
             mono(11.0),
@@ -1390,6 +1393,112 @@ fn build_errors(app: &mut FrameApp, ui: &mut egui::Ui) {
                 doc.goto_column = Some(column);
             }
         }
+    }
+}
+
+pub fn git_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Git").font(golos_medium(13.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("×").clicked() {
+                app.git_open = false;
+            }
+        });
+    });
+
+    if app.git_repo.is_none() {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("Проект не является Git-репозиторием")
+                .font(golos_medium(12.0))
+                .color(QUIET),
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let branch = app.git_branch.clone().unwrap_or_else(|| "—".to_owned());
+        ui.label(egui::RichText::new(branch).font(mono(12.0)).color(SUB));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Обновить").clicked() {
+                app.refresh_git();
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    let mut picked: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("git-files")
+        .max_height(150.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if app.git_entries.is_empty() {
+                ui.label(
+                    egui::RichText::new("Нет изменений")
+                        .font(mono(11.0))
+                        .color(QUIET),
+                );
+                return;
+            }
+            for (index, entry) in app.git_entries.iter().enumerate() {
+                let label = format!("{}  {}", entry.code, entry.path.display());
+                let resp = ui.selectable_label(
+                    app.git_selected == Some(index),
+                    egui::RichText::new(label).font(mono(11.0)).color(TEXT),
+                );
+                if resp.clicked() {
+                    picked = Some(index);
+                }
+            }
+        });
+    if let Some(index) = picked {
+        app.git_selected = Some(index);
+        app.git_diff_selected();
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(app.git_selected.is_some(), |ui| {
+            if ui.button("Индексировать").clicked() {
+                app.git_stage_selected();
+            }
+            if ui.button("Снять с индекса").clicked() {
+                app.git_unstage_selected();
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical()
+        .id_salt("git-diff")
+        .max_height(180.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for line in app.git_diff.lines() {
+                ui.label(egui::RichText::new(line).font(mono(10.0)).color(SUB));
+            }
+        });
+
+    ui.add_space(8.0);
+    ui.add(
+        egui::TextEdit::singleline(&mut app.git_message)
+            .hint_text("Сообщение коммита")
+            .id_salt("git-message")
+            .desired_width(ui.available_width())
+            .font(mono(11.0)),
+    );
+    ui.add_space(4.0);
+    ui.add_enabled_ui(!app.git_message.trim().is_empty(), |ui| {
+        if ui.button("Закоммитить").clicked() {
+            app.git_commit();
+        }
+    });
+
+    if let Some(err) = app.git_error.clone() {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(err).font(mono(11.0)).color(ERROR));
     }
 }
 
