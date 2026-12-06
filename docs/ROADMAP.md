@@ -154,10 +154,11 @@
     `-DCMAKE_BUILD_TYPE=Debug`, `CMAKE_PREFIX_PATH` на Qt,
     `-DCMAKE_C(XX)_COMPILER` из комплекта,
     `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`), затем
-    `cmake --build <папка сборки> --parallel -jN`;
+    `cmake --build <папка сборки> --parallel N`;
     при наличии `CMakeCache.txt` — только сборка;
-  - [x] запуск: exe ищется в `debug/`/`release/`, затем рекурсивно
-    (до 3 уровней) в папке сборки — сначала совпадение с именем цели,
+  - [x] запуск: сначала `debug/`/`release/` папки сборки —
+    `<цель>.exe` либо самый свежий exe в этих папках; затем рекурсивно
+    (до 3 уровней) в дереве сборки — сначала совпадение с именем цели,
     иначе самый свежий exe;
   - [x] clangd: если в папке сборки есть `compile_commands.json`,
     сгенерированный CMake (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`),
