@@ -1574,10 +1574,16 @@ pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
             .show(&mut list, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for variable in &variables {
+                    // Full value stays in the model; the cap is display-only
+                    // (Qt structs can print thousands of chars).
                     ui.label(
-                        egui::RichText::new(format!("{} = {}", variable.name, variable.value))
-                            .font(mono(11.0))
-                            .color(TEXT),
+                        egui::RichText::new(format!(
+                            "{} = {}",
+                            variable.name,
+                            shorten(&variable.value, 120)
+                        ))
+                        .font(mono(11.0))
+                        .color(TEXT),
                     );
                 }
             });
@@ -1616,7 +1622,7 @@ pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
         p.text(
             Pos2::new(r.left() + pad, y + 8.0),
             Align2::LEFT_CENTER,
-            result,
+            shorten(result, 300),
             mono(11.0),
             QUIET,
         );
