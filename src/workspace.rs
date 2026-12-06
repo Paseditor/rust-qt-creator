@@ -37,24 +37,36 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         .get(index)
         .map(|doc| app.diagnostics_for(&doc.path))
         .unwrap_or_default();
+    let breakpoints = app
+        .documents
+        .get(index)
+        .map(|doc| app.breakpoints_for(&doc.path))
+        .unwrap_or_default();
     let Some(doc) = app.documents.get_mut(index) else {
         empty_state(ui, "Нет открытых файлов");
         return;
     };
     let lang = doc.kind.lang();
-    let changed = editor::code_editor(
+    let breakable = matches!(doc.kind, FileKind::Cpp | FileKind::Header);
+    let output = editor::code_editor(
         ui,
         &mut doc.text,
         lang,
         &mut doc.caret_line,
         &diagnostics,
+        &breakpoints,
         doc.goto_line,
     );
     if doc.goto_line.is_some() {
         doc.goto_line = None;
     }
-    if changed {
+    if output.changed {
         doc.dirty = true;
+    }
+    if breakable {
+        if let Some(line) = output.gutter_line {
+            app.toggle_breakpoint(line);
+        }
     }
 }
 
@@ -94,8 +106,9 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         };
         let lang = doc.kind.lang();
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], None);
-            if changed {
+            let output =
+                editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], &[], None);
+            if output.changed {
                 doc.dirty = true;
             }
         });
@@ -471,8 +484,9 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     let index = app.active_doc;
     if let Some(doc) = app.documents.get_mut(index) {
         let lang = doc.kind.lang();
-        let changed = editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], None);
-        if changed {
+        let output =
+            editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], &[], None);
+        if output.changed {
             doc.dirty = true;
         }
     }

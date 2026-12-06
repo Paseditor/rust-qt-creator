@@ -10,6 +10,19 @@ const LINE_HEIGHT: f32 = 22.0;
 const GUTTER: f32 = 48.0;
 const TEXT_LEFT: f32 = 60.0;
 
+pub struct EditorOutput {
+    pub changed: bool,
+    pub gutter_line: Option<usize>,
+}
+
+pub fn line_at(top: f32, y: f32) -> usize {
+    if y < top {
+        0
+    } else {
+        ((y - top) / LINE_HEIGHT).floor() as usize + 1
+    }
+}
+
 fn fmt(color: Color32) -> egui::TextFormat {
     egui::TextFormat {
         font_id: theme::mono(13.0),
@@ -238,8 +251,9 @@ pub fn code_editor(
     lang: Lang,
     caret_line: &mut usize,
     diagnostics: &[Diagnostic],
+    breakpoints: &[usize],
     goto_line: Option<usize>,
-) -> bool {
+) -> EditorOutput {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
 
@@ -250,6 +264,22 @@ pub fn code_editor(
             let height = content_h.max(ui.available_height());
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+
+            let gutter = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top()),
+                egui::vec2(GUTTER, height),
+            );
+            let gutter_response = ui.interact(
+                gutter,
+                ui.make_persistent_id("editor-gutter"),
+                egui::Sense::click(),
+            );
+            let gutter_line = if gutter_response.clicked() {
+                ui.input(|i| i.pointer.interact_pos())
+                    .map(|p| line_at(rect.top(), p.y))
+            } else {
+                None
+            };
 
             let active = (*caret_line).clamp(1, line_count);
             let top = rect.top() + (active - 1) as f32 * LINE_HEIGHT;
@@ -279,59 +309,71 @@ pub fn code_editor(
                 );
             }
 
+            for line in breakpoints {
+                if (1..=line_count).contains(line) {
+                    let y = rect.top() + (*line - 1) as f32 * LINE_HEIGHT + LINE_HEIGHT / 2.0;
+                    p.circle_filled(Pos2::new(rect.left() + 16.0, y), 4.0, theme::ERROR);
+                }
+            }
+
             let edit_rect = Rect::from_min_size(
                 Pos2::new(rect.left() + TEXT_LEFT, rect.top()),
                 egui::vec2(width - TEXT_LEFT, height),
             );
             let visible_rows = (height / LINE_HEIGHT).ceil().max(1.0) as usize + 1;
-            ui.scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
-                ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
-                let font: FontId = theme::mono(13.0);
-                let mut layouter =
-                    |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| -> std::sync::Arc<egui::Galley> {
-                        let mut job = highlight(buf.as_str(), lang);
-                        job.wrap.max_width = wrap;
-                        ui.ctx().fonts_mut(|f| f.layout_job(job))
-                    };
-                let out = TextEdit::multiline(text)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::ZERO)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(visible_rows)
-                    .font(font)
-                    .text_color(TEXT)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                let mut out = out;
-                if let Some(range) = out.cursor_range {
-                    let idx = range.primary.index.0;
-                    if goto_line.is_none() {
-                        *caret_line =
-                            text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
+            let changed = ui
+                .scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
+                    ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
+                    let font: FontId = theme::mono(13.0);
+                    let mut layouter =
+                        |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| -> std::sync::Arc<egui::Galley> {
+                            let mut job = highlight(buf.as_str(), lang);
+                            job.wrap.max_width = wrap;
+                            ui.ctx().fonts_mut(|f| f.layout_job(job))
+                        };
+                    let out = TextEdit::multiline(text)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(visible_rows)
+                        .font(font)
+                        .text_color(TEXT)
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    let mut out = out;
+                    if let Some(range) = out.cursor_range {
+                        let idx = range.primary.index.0;
+                        if goto_line.is_none() {
+                            *caret_line =
+                                text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
+                        }
                     }
-                }
-                if let Some(line) = goto_line {
-                    let index: usize = text
-                        .split('\n')
-                        .take(line.saturating_sub(1))
-                        .map(|part| part.chars().count() + 1)
-                        .sum();
-                    let index = index.min(text.chars().count());
-                    out.state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(
-                            egui::text::CCursor::new(index),
-                        )));
-                    out.state.store(ui.ctx(), out.response.id);
-                    out.response.request_focus();
-                    *caret_line = line;
-                }
-                if !diagnostics.is_empty() {
-                    draw_diagnostics(ui, edit_rect, text, diagnostics);
-                }
-                out.response.changed()
-            })
-            .inner
+                    if let Some(line) = goto_line {
+                        let index: usize = text
+                            .split('\n')
+                            .take(line.saturating_sub(1))
+                            .map(|part| part.chars().count() + 1)
+                            .sum();
+                        let index = index.min(text.chars().count());
+                        out.state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(index),
+                            )));
+                        out.state.store(ui.ctx(), out.response.id);
+                        out.response.request_focus();
+                        *caret_line = line;
+                    }
+                    if !diagnostics.is_empty() {
+                        draw_diagnostics(ui, edit_rect, text, diagnostics);
+                    }
+                    out.response.changed()
+                })
+                .inner;
+            EditorOutput {
+                changed,
+                gutter_line,
+            }
         })
         .inner
 }
@@ -400,5 +442,13 @@ mod tests {
     fn empty_input_is_safe() {
         let job = highlight("", Lang::Cpp);
         assert!(job.text.is_empty());
+    }
+
+    #[test]
+    fn gutter_line_from_pointer() {
+        assert_eq!(line_at(100.0, 100.0), 1);
+        assert_eq!(line_at(100.0, 121.0), 1);
+        assert_eq!(line_at(100.0, 122.0), 2);
+        assert_eq!(line_at(100.0, 99.0), 0);
     }
 }
