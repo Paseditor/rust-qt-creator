@@ -122,6 +122,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
             Stroke::new(1.0, LINE),
         );
     }
+    let focus_goto = !app.find_open;
     {
         let Some(doc) = app.documents.get_mut(index) else {
             empty_state(ui, "Нет открытых файлов");
@@ -142,7 +143,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
                 &[],
                 goto,
                 &[],
-                true,
+                focus_goto,
             );
             doc.caret_line = output.caret.0;
             doc.caret_column = output.caret.1;
@@ -523,6 +524,7 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         );
     }
     let index = app.active_doc;
+    let focus_goto = !app.find_open;
     if let Some(doc) = app.documents.get_mut(index) {
         let lang = doc.kind.lang();
         let goto = doc
@@ -537,7 +539,7 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
             &[],
             goto,
             &[],
-            true,
+            focus_goto,
         );
         doc.caret_line = output.caret.0;
         doc.caret_column = output.caret.1;
