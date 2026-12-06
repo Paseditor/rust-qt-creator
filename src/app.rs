@@ -255,6 +255,9 @@ impl FrameApp {
                 let _ = self.settings.save();
 
                 self.project = Some(project);
+                self.breakpoints.clear();
+                self.debug_frames.clear();
+                self.debug_output_seen = 0;
                 self.documents.clear();
                 self.active_doc = 0;
                 self.mode = Mode::Cpp;
@@ -906,6 +909,8 @@ impl FrameApp {
         {
             self.debug = None;
         }
+        self.debug_frames.clear();
+        self.debug_output_seen = 0;
         self.stop_preview();
         self.stop_run();
         let Some(project) = &self.project else {
@@ -929,14 +934,12 @@ impl FrameApp {
             return;
         };
 
-        self.debug_visible = true;
-        self.debug_frames.clear();
-        self.console.clear();
-        self.console_visible = true;
-        self.debug_output_seen = 0;
         let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
         match debug::GdbSession::start(gdb, target, dir, Some(path_env)) {
             Ok(mut session) => {
+                self.debug_visible = true;
+                self.console.clear();
+                self.console_visible = true;
                 for (path, line) in self.breakpoints.clone() {
                     session.insert_breakpoint(&path, line);
                 }
@@ -1029,11 +1032,16 @@ impl FrameApp {
     }
 
     pub fn debug_goto_frame(&mut self, frame: &debug::Frame) {
-        if let Some(file) = &frame.file {
-            self.open_file(file.clone());
-        }
-        if let Some(line) = frame.line {
-            if let Some(doc) = self.documents.get_mut(self.active_doc) {
+        let Some(file) = &frame.file else {
+            return;
+        };
+        self.open_file(file.clone());
+        let Some(line) = frame.line else {
+            return;
+        };
+        let key = lsp::path_key(file);
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            if lsp::path_key(&doc.path) == key {
                 doc.goto_line = Some(line);
             }
         }

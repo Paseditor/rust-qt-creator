@@ -1238,6 +1238,17 @@ fn snap_geometry(
     )
 }
 
+fn debug_reason(status: &str) -> &'static str {
+    match status {
+        "breakpoint-hit" => "Останов на breakpoint",
+        "end-stepping-range" => "Шаг выполнен",
+        "function-finished" => "Функция завершена",
+        "signal-received" => "Получен сигнал",
+        "exited-normally" | "exited" => "Программа завершена",
+        _ => "Останов",
+    }
+}
+
 fn debug_button(ui: &egui::Ui, p: &egui::Painter, rect: Rect, label: &str, enabled: bool) -> bool {
     let resp = ui.interact(
         rect,
@@ -1329,7 +1340,7 @@ pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
         p.text(
             Pos2::new(r.left() + pad, y + 8.0),
             Align2::LEFT_CENTER,
-            &reason,
+            debug_reason(&reason),
             mono(11.0),
             QUIET,
         );

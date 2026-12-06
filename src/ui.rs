@@ -82,7 +82,7 @@ pub fn header(app: &mut FrameApp, ui: &mut egui::Ui) {
                 SUB,
             );
             let name_right = bar.left() + 16.0 + name.chars().count() as f32 * 9.6;
-            let actions_left = bar.right() - 16.0 - 312.0;
+            let actions_left = bar.right() - 16.0 - 402.0;
             mode_switch(app, ui, &bar, (name_right + actions_left) / 2.0);
             actions(app, ui, &bar);
         }

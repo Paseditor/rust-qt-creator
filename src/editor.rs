@@ -277,6 +277,7 @@ pub fn code_editor(
             let gutter_line = if gutter_response.clicked() {
                 ui.input(|i| i.pointer.interact_pos())
                     .map(|p| line_at(rect.top(), p.y))
+                    .filter(|line| (1..=line_count).contains(line))
             } else {
                 None
             };
