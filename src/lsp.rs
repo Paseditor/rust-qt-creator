@@ -649,7 +649,8 @@ pub fn parse_workspace_symbols(result: &Value) -> Vec<Symbol> {
         .collect()
 }
 
-fn language_id(path: &Path) -> &'static str {    match path
+fn language_id(path: &Path) -> &'static str {
+    match path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()

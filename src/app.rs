@@ -1201,7 +1201,9 @@ impl FrameApp {
         let symbols = lsp.take_symbols();
         if !symbols.is_empty() {
             if let Some(quick) = self.quick_open.as_mut() {
-                if quick.mode == QuickMode::Symbols {
+                // A late response for a cleared query must not repopulate
+                // items under an empty input.
+                if quick.mode == QuickMode::Symbols && !quick.query.trim().is_empty() {
                     quick.items = symbols
                         .into_iter()
                         .map(|symbol| QuickItem {
@@ -1454,7 +1456,11 @@ impl FrameApp {
             QuickMode::Symbols => {
                 let query = quick.query.trim().to_owned();
                 if query.is_empty() {
+                    // Clearing the query must also clear the dedupe marker,
+                    // or retyping the same query never fires again.
+                    self.quick_sent.clear();
                     quick.items.clear();
+                    quick.index = 0;
                     return;
                 }
                 if query != self.quick_sent {
@@ -1472,24 +1478,26 @@ impl FrameApp {
     }
 
     pub fn accept_quick(&mut self) {
-        let Some(item) = self
-            .quick_open
-            .as_ref()
-            .and_then(|quick| quick.items.get(quick.index))
-            .cloned()
-        else {
+        let Some(quick) = self.quick_open.as_ref() else {
             return;
         };
+        let Some(item) = quick.items.get(quick.index).cloned() else {
+            return;
+        };
+        // Files jump only when there is a real position; a symbol always
+        // lands on its declared location.
+        let skip_goto = quick.mode == QuickMode::Files && (item.line, item.column) == (1, 1);
         let goto = (item.line, item.column);
         self.close_quick();
         self.open_file(item.path.clone());
-        if goto != (1, 1) {
-            let key = lsp::path_key(&item.path);
-            if let Some(doc) = self.documents.get_mut(self.active_doc) {
-                if lsp::path_key(&doc.path) == key {
-                    doc.goto_line = Some(goto.0);
-                    doc.goto_column = Some(goto.1);
-                }
+        if skip_goto {
+            return;
+        }
+        let key = lsp::path_key(&item.path);
+        if let Some(doc) = self.documents.get_mut(self.active_doc) {
+            if lsp::path_key(&doc.path) == key {
+                doc.goto_line = Some(goto.0);
+                doc.goto_column = Some(goto.1);
             }
         }
     }
@@ -2693,6 +2701,10 @@ impl eframe::App for FrameApp {
                     });
                 });
             if changed {
+                // A new query starts at its best match.
+                if let Some(quick) = &mut self.quick_open {
+                    quick.index = 0;
+                }
                 self.refresh_quick();
             }
             // Accept after the iteration, never inside it: the closure only
@@ -2782,6 +2794,22 @@ mod tests {
         assert_eq!(completion_prefix_range("foo(QGui", 8), (4, 8));
         assert_eq!(completion_prefix_range("a.bar", 5), (2, 5));
         assert_eq!(completion_prefix_range("abc", 0), (0, 0));
+    }
+
+    #[test]
+    fn clearing_quick_query_resets_symbol_request_state() {
+        let mut app = FrameApp::new();
+        app.screen = Screen::Project;
+        app.open_quick(QuickMode::Symbols);
+        // Simulate a previous request so the dedupe marker is set.
+        app.quick_sent = "foo".to_owned();
+        app.quick_open.as_mut().unwrap().index = 3;
+        app.refresh_quick(); // query is empty
+
+        let quick = app.quick_open.as_ref().unwrap();
+        assert!(quick.items.is_empty());
+        assert_eq!(quick.index, 0);
+        assert!(app.quick_sent.is_empty());
     }
 
     #[test]
