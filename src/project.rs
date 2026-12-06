@@ -179,9 +179,20 @@ pub fn find_cmake(root: &Path) -> Option<PathBuf> {
 pub fn target_from_cmake(cmake: &Path) -> Option<String> {
     let text = fs::read_to_string(cmake).ok()?;
     for line in text.lines() {
-        let Some(idx) = line.to_lowercase().find("project(") else {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let Some(idx) = lower.find("project(") else {
             continue;
         };
+        // to_ascii_lowercase keeps byte length, so idx slices `line` safely.
+        if idx > 0 {
+            let before = lower.as_bytes()[idx - 1];
+            if before.is_ascii_alphanumeric() || before == b'_' {
+                continue; // e.g. `myproject(` — not a project declaration
+            }
+        }
         let rest = &line[idx + "project(".len()..];
         let token = rest
             .split(|c: char| c.is_whitespace() || c == ')')
@@ -247,13 +258,14 @@ pub fn detect_run_target(build_dir: &Path, target: &str) -> Option<PathBuf> {
     // CMake layouts put exes anywhere under the build dir (Debug/, kit/, root).
     let mut exes: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     collect_exes(build_dir, 0, &mut exes);
+    exes.sort_by_key(|(t, _)| *t);
     if let Some((_, path)) = exes
         .iter()
+        .rev()
         .find(|(_, p)| p.file_stem().map(|s| s.eq_ignore_ascii_case(target)).unwrap_or(false))
     {
         return Some(path.clone());
     }
-    exes.sort_by_key(|(t, _)| *t);
     exes.last().map(|(_, p)| p.clone())
 }
 
@@ -474,6 +486,38 @@ mod tests {
         std::fs::write(&file, "cmake_minimum_required(VERSION 3.16)\nproject(MyApp LANGUAGES CXX)\n").unwrap();
         assert_eq!(target_from_cmake(&file).as_deref(), Some("MyApp"));
         assert_eq!(find_cmake(&dir), Some(file));
+        // comments skipped, `myproject(` boundary-rejected, case-insensitive match
+        let tricky = dir.join("Tricky.txt");
+        std::fs::write(&tricky, "# project(Fake)\nmyproject(Nope)\nPROJECT(Real)\n").unwrap();
+        assert_eq!(target_from_cmake(&tricky).as_deref(), Some("Real"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pro_wins_over_cmake() {
+        let dir = std::env::temp_dir().join(format!("frame-pro-vs-cmake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("CMakeLists.txt"), "project(CmakeApp)\n").unwrap();
+        fs::write(dir.join("App.pro"), "TARGET = ProApp\n").unwrap();
+        let p = Project::open(dir.clone()).unwrap();
+        assert!(p.pro.is_some());
+        assert!(p.cmake.is_some());
+        assert_eq!(p.target_name(), "ProApp");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stem_match_prefers_newest_exe() {
+        let dir = std::env::temp_dir().join(format!("frame-cmake-newest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a/App.exe"), "stub").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("b/App.exe"), "stub").unwrap();
+        let found = detect_run_target(&dir, "App").unwrap();
+        assert!(found.starts_with(dir.join("b")), "got {}", found.display());
         let _ = fs::remove_dir_all(dir);
     }
 
