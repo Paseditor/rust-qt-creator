@@ -916,34 +916,68 @@ impl FrameApp {
             }
         }
         let makefile = project.build_dir.join("Makefile");
-        if project.pro.is_none() && !makefile.is_file() {
+        if project.pro.is_none() && project.cmake.is_none() && !makefile.is_file() {
             self.message("В проекте нет .pro или Makefile.".to_owned());
             return;
         }
 
         let path_env = env_with(&kit.qt_bin, &kit.make_bin);
-        let mut commands = Vec::new();
-        if !makefile.is_file() {
-            if let Some(pro) = &project.pro {
-                let mut qmake = Command::new(&kit.qmake);
-                qmake
-                    .current_dir(&project.build_dir)
-                    .arg("-o")
-                    .arg("Makefile")
-                    .arg(pro)
-                    .args(["-spec", "win32-g++", "CONFIG+=debug", "CONFIG+=qml_debug"])
-                    .env("PATH", &path_env);
-                commands.push(qmake);
-            }
-        }
         let jobs = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let mut make = Command::new(&kit.make);
-        make.current_dir(&project.build_dir)
-            .arg(format!("-j{jobs}"))
-            .env("PATH", &path_env);
-        commands.push(make);
+        let mut commands = Vec::new();
+        if project.pro.is_none() && project.cmake.is_some() {
+            let Some(cmake) = find_cmake_exe() else {
+                self.message("cmake не найден.".to_owned());
+                return;
+            };
+            if !project.build_dir.join("CMakeCache.txt").is_file() {
+                let qt_root = kit
+                    .qt_bin
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| kit.qt_bin.clone());
+                let mut configure = Command::new(&cmake);
+                configure
+                    .args(cmake_configure_args(
+                        &project.root,
+                        &project.build_dir,
+                        &qt_root,
+                        &kit.make_bin.join("gcc.exe"),
+                        &kit.make_bin.join("g++.exe"),
+                    ))
+                    .env("PATH", &path_env);
+                commands.push(configure);
+            }
+            let mut build = Command::new(&cmake);
+            build
+                .current_dir(&project.build_dir)
+                .arg("--build")
+                .arg(&project.build_dir)
+                .arg("--parallel")
+                .arg(jobs.to_string())
+                .env("PATH", &path_env);
+            commands.push(build);
+        } else {
+            if !makefile.is_file() {
+                if let Some(pro) = &project.pro {
+                    let mut qmake = Command::new(&kit.qmake);
+                    qmake
+                        .current_dir(&project.build_dir)
+                        .arg("-o")
+                        .arg("Makefile")
+                        .arg(pro)
+                        .args(["-spec", "win32-g++", "CONFIG+=debug", "CONFIG+=qml_debug"])
+                        .env("PATH", &path_env);
+                    commands.push(qmake);
+                }
+            }
+            let mut make = Command::new(&kit.make);
+            make.current_dir(&project.build_dir)
+                .arg(format!("-j{jobs}"))
+                .env("PATH", &path_env);
+            commands.push(make);
+        }
 
         self.console.clear();
         self.console_visible = true;
@@ -1194,12 +1228,16 @@ impl FrameApp {
         let kit = self.settings.kit.as_ref();
         let qt_bin = kit.map(|kit| kit.qt_bin.clone());
         let driver = lsp::find_driver(kit.map(|kit| kit.make_bin.as_path()));
-        let compile_dir = lsp::prepare_compile_commands(
-            &root,
-            &build_dir,
-            qt_bin.as_deref(),
-            driver.as_deref(),
-        );
+        let compile_dir = if build_dir.join("compile_commands.json").is_file() {
+            Some(build_dir.clone())
+        } else {
+            lsp::prepare_compile_commands(
+                &root,
+                &build_dir,
+                qt_bin.as_deref(),
+                driver.as_deref(),
+            )
+        };
         match LspClient::start(root, clangd, compile_dir, driver) {
             Ok(client) => self.lsp = Some(client),
             Err(err) => self.message(format!("clangd: {err}")),
@@ -2353,6 +2391,46 @@ fn env_with(qt_bin: &Path, make_bin: &Path) -> String {
     parts.join(";")
 }
 
+/// Locate cmake: PATH first, then the standard Windows install directory.
+pub fn find_cmake_exe() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(';') {
+            if dir.trim().is_empty() {
+                continue;
+            }
+            candidates.push(PathBuf::from(dir).join("cmake.exe"));
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\CMake\bin\cmake.exe"));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Pure configure arguments for a MinGW/Qt CMake project, so tests can check
+/// the generator, export flag and compilers without running cmake.
+fn cmake_configure_args(
+    root: &Path,
+    build_dir: &Path,
+    qt_root: &Path,
+    gcc: &Path,
+    gxx: &Path,
+) -> Vec<String> {
+    let with_prefix = |prefix: &str, path: &Path| format!("{prefix}{}", path.display());
+    vec![
+        "-S".to_owned(),
+        root.display().to_string(),
+        "-B".to_owned(),
+        build_dir.display().to_string(),
+        "-G".to_owned(),
+        "MinGW Makefiles".to_owned(),
+        "-DCMAKE_BUILD_TYPE=Debug".to_owned(),
+        with_prefix("-DCMAKE_PREFIX_PATH=", qt_root),
+        with_prefix("-DCMAKE_C_COMPILER=", gcc),
+        with_prefix("-DCMAKE_CXX_COMPILER=", gxx),
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".to_owned(),
+    ]
+}
+
 fn resolve_path(root: &Path, value: &str) -> PathBuf {
     let path = PathBuf::from(value);
     if path.is_absolute() {
@@ -3087,6 +3165,29 @@ impl eframe::App for FrameApp {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn configure_args_include_generator_and_export() {
+        let args = cmake_configure_args(
+            Path::new(r"D:\proj"),
+            Path::new(r"D:\proj\build"),
+            Path::new(r"D:\Qt\6.6.0\mingw_64"),
+            Path::new(r"D:\mingw\bin\gcc.exe"),
+            Path::new(r"D:\mingw\bin\g++.exe"),
+        );
+        assert!(args.windows(2).any(|w| w == ["-G", "MinGW Makefiles"]));
+        assert!(args.contains(&"-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".to_owned()));
+        assert!(args.contains(&"-DCMAKE_BUILD_TYPE=Debug".to_owned()));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("CMAKE_PREFIX_PATH=D:\\Qt\\6.6.0\\mingw_64")));
+        assert!(args.iter().any(|a| a.contains("CMAKE_C_COMPILER=") && a.ends_with("gcc.exe")));
+        assert!(args.iter().any(|a| a.contains("CMAKE_CXX_COMPILER=") && a.ends_with("g++.exe")));
+        assert_eq!(
+            args.iter().position(|a| a == "-S").map(|i| args[i + 1].as_str()),
+            Some(r"D:\proj")
+        );
+    }
 
     #[test]
     fn parses_gcc_build_errors() {
