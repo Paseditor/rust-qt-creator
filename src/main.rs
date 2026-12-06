@@ -1,5 +1,7 @@
 mod app;
 mod build;
+#[allow(dead_code)] // consumed by the debug panel (Task 2)
+mod debug;
 mod designer;
 mod editor;
 mod lsp;
