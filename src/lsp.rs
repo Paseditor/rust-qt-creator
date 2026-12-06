@@ -37,6 +37,14 @@ pub struct Location {
 enum RequestKind {
     Definition,
     Hover,
+    Completion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: String,
+    pub insert_text: String,
 }
 
 struct OpenDoc {
@@ -59,6 +67,7 @@ pub struct LspClient {
     pending: HashMap<i64, RequestKind>,
     definitions: Vec<Location>,
     hover: Option<String>,
+    completions: Vec<CompletionItem>,
 }
 
 impl LspClient {
@@ -110,6 +119,7 @@ impl LspClient {
             pending: HashMap::new(),
             definitions: Vec::new(),
             hover: None,
+            completions: Vec::new(),
         };
         let id = client.request_id();
         client.initialize_id = Some(id);
@@ -199,6 +209,27 @@ impl LspClient {
         self.hover.take()
     }
 
+    // Used by the completion popup in Task 2; drop the allow once wired.
+    #[allow(dead_code)]
+    pub fn request_completion(&mut self, path: &Path, line: usize, column: usize) -> bool {
+        self.request(
+            RequestKind::Completion,
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": file_uri(path) },
+                "position": {
+                    "line": line.saturating_sub(1),
+                    "character": column.saturating_sub(1)
+                }
+            }),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn take_completions(&mut self) -> Vec<CompletionItem> {
+        std::mem::take(&mut self.completions)
+    }
+
     pub fn poll(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -241,6 +272,7 @@ impl LspClient {
             match kind {
                 RequestKind::Definition => self.definitions = parse_definition(&value["result"]),
                 RequestKind::Hover => self.hover = parse_hover(&value["result"]),
+                RequestKind::Completion => self.completions = parse_completion(&value["result"]),
             }
             return;
         }
@@ -498,6 +530,39 @@ fn clean_hover(text: &str) -> String {
         .map(|line| line.replace("**", "").replace('`', "").trim().to_owned())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Parse a `textDocument/completion` result: either a `CompletionList`
+/// (`{"items": [...]}`) or a bare array of items. Insert text prefers
+/// `textEdit.newText`, then `insertText`, then `label`; capped at 200 items.
+fn parse_completion(result: &Value) -> Vec<CompletionItem> {
+    let items = match result.get("items").and_then(Value::as_array) {
+        Some(items) => items,
+        None => match result {
+            Value::Array(items) => items,
+            _ => return Vec::new(),
+        },
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label").and_then(Value::as_str)?;
+            (!label.is_empty()).then(|| CompletionItem {
+                label: label.to_owned(),
+                detail: item
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                insert_text: item["textEdit"]["newText"]
+                    .as_str()
+                    .or_else(|| item.get("insertText").and_then(Value::as_str))
+                    .unwrap_or(label)
+                    .to_owned(),
+            })
+        })
+        .take(200)
+        .collect()
 }
 
 fn language_id(path: &Path) -> &'static str {
@@ -865,6 +930,28 @@ mod tests {
         assert_eq!((list[0].line, list[0].column), (5, 1));
 
         assert!(parse_definition(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parses_completion_list_and_text_edit() {
+        let list = json!({
+            "isIncomplete": false,
+            "items": [
+                { "label": "QGuiApplication", "detail": "class", "textEdit": { "newText": "QGuiApplication" } },
+                { "label": "QGuiApplicationPrivate", "kind": 7 }
+            ]
+        });
+        let items = parse_completion(&list);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "QGuiApplication");
+        assert_eq!(items[0].detail, "class");
+        assert_eq!(items[0].insert_text, "QGuiApplication");
+        assert_eq!(items[1].insert_text, "QGuiApplicationPrivate");
+
+        let array = json!([{ "label": "foo", "insertText": "foo()" }]);
+        let items = parse_completion(&array);
+        assert_eq!(items[0].insert_text, "foo()");
+        assert!(parse_completion(&Value::Null).is_empty());
     }
 
     #[test]
