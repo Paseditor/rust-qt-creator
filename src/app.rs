@@ -1571,6 +1571,8 @@ impl FrameApp {
         };
         self.git_branch = git::branch(&repo);
         self.git_entries = git::status(&repo);
+        // A successful refresh supersedes any earlier failure.
+        self.git_error = None;
         match self.git_selected {
             Some(index) if index < self.git_entries.len() => self.git_diff_selected(),
             _ => {
@@ -1596,7 +1598,10 @@ impl FrameApp {
             return;
         };
         match git::stage(&repo, &path) {
-            Ok(()) => self.refresh_git(),
+            Ok(()) => {
+                self.git_error = None;
+                self.refresh_git();
+            }
             Err(err) => self.git_error = Some(err),
         }
     }
@@ -1612,7 +1617,10 @@ impl FrameApp {
             return;
         };
         match git::unstage(&repo, &path) {
-            Ok(()) => self.refresh_git(),
+            Ok(()) => {
+                self.git_error = None;
+                self.refresh_git();
+            }
             Err(err) => self.git_error = Some(err),
         }
     }
@@ -1636,7 +1644,10 @@ impl FrameApp {
         };
         let path = entry.path.clone();
         match git::diff(&repo, &path) {
-            Ok(text) => self.git_diff = text,
+            Ok(text) => {
+                self.git_error = None;
+                self.git_diff = text;
+            }
             Err(err) => self.git_error = Some(err),
         }
     }

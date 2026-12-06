@@ -49,8 +49,14 @@ pub fn branch(root: &Path) -> Option<String> {
 }
 
 /// All changed files from `git status --porcelain`.
+// ponytail: quotePath=false keeps Cyrillic paths raw instead of quoted
+// octal escapes, which stage/unstage/diff could not resolve.
 pub fn status(root: &Path) -> Vec<GitEntry> {
-    let out = run(root, &["status", "--porcelain"]).unwrap_or_default();
+    let out = run(
+        root,
+        &["-c", "core.quotePath=false", "status", "--porcelain"],
+    )
+    .unwrap_or_default();
     parse_status(&out)
 }
 
@@ -112,6 +118,8 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parses_porcelain_status() {
@@ -122,6 +130,43 @@ mod tests {
         assert_eq!(entries[0].path, PathBuf::from("src/main.cpp"));
         assert_eq!(entries[1].code, "??");
         assert_eq!(entries[3].path, PathBuf::from("new.cpp"));
+    }
+
+    #[test]
+    fn parse_status_keeps_non_ascii_paths_raw() {
+        let entries = parse_status("?? тест.txt\nR  старый.cpp -> новый.cpp\n");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, PathBuf::from("тест.txt"));
+        assert_eq!(entries[1].path, PathBuf::from("новый.cpp"));
+    }
+
+    #[test]
+    fn status_reports_unquoted_non_ascii_paths() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-git-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let init = Command::new("git")
+            .current_dir(&dir)
+            .args(["init"])
+            .output()
+            .unwrap();
+        if !init.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return; // no usable git: nothing to assert
+        }
+        fs::write(dir.join("тест.txt"), "x\n").unwrap();
+
+        let entries = status(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].code, "??");
+        assert_eq!(entries[0].path, PathBuf::from("тест.txt"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
