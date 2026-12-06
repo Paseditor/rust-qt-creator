@@ -27,6 +27,17 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+enum RequestKind {
+    Definition,
+}
+
 struct OpenDoc {
     version: i64,
     text: String,
@@ -44,6 +55,8 @@ pub struct LspClient {
     pub status: String,
     diagnostics: HashMap<String, (PathBuf, Vec<Diagnostic>)>,
     open: HashMap<String, OpenDoc>,
+    pending: HashMap<i64, RequestKind>,
+    definitions: Vec<Location>,
 }
 
 impl LspClient {
@@ -92,6 +105,8 @@ impl LspClient {
             status: String::new(),
             diagnostics: HashMap::new(),
             open: HashMap::new(),
+            pending: HashMap::new(),
+            definitions: Vec::new(),
         };
         let id = client.request_id();
         client.initialize_id = Some(id);
@@ -135,6 +150,34 @@ impl LspClient {
         }
     }
 
+    fn request(&mut self, kind: RequestKind, method: &str, params: Value) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let id = self.request_id();
+        self.pending.insert(id, kind);
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        true
+    }
+
+    pub fn request_definition(&mut self, path: &Path, line: usize, column: usize) -> bool {
+        self.request(
+            RequestKind::Definition,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": file_uri(path) },
+                "position": {
+                    "line": line.saturating_sub(1),
+                    "character": column.saturating_sub(1)
+                }
+            }),
+        )
+    }
+
+    pub fn take_definitions(&mut self) -> Vec<Location> {
+        std::mem::take(&mut self.definitions)
+    }
+
     pub fn poll(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -173,6 +216,12 @@ impl LspClient {
         let Some(id) = value.get("id").and_then(Value::as_i64) else {
             return;
         };
+        if let Some(kind) = self.pending.remove(&id) {
+            match kind {
+                RequestKind::Definition => self.definitions = parse_definition(&value["result"]),
+            }
+            return;
+        }
         if Some(id) != self.initialize_id {
             return;
         }
@@ -354,6 +403,39 @@ fn parse_publish_diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diagnostic>
         }
     }
     Some((path, list))
+}
+
+fn parse_definition(result: &Value) -> Vec<Location> {
+    let items: Vec<&Value> = match result {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![result],
+        _ => Vec::new(),
+    };
+    let mut list = Vec::new();
+    for item in items {
+        let uri = item
+            .get("targetUri")
+            .or_else(|| item.get("uri"))
+            .and_then(Value::as_str);
+        let range = item
+            .get("targetRange")
+            .or_else(|| item.get("range"))
+            .unwrap_or(&Value::Null);
+        let start = &range["start"];
+        let Some(path) = uri.and_then(uri_to_path) else {
+            continue;
+        };
+        let Some(line) = start.get("line").and_then(Value::as_u64) else {
+            continue;
+        };
+        let column = start.get("character").and_then(Value::as_u64).unwrap_or(0);
+        list.push(Location {
+            path,
+            line: line as usize + 1,
+            column: column as usize + 1,
+        });
+    }
+    list
 }
 
 fn language_id(path: &Path) -> &'static str {
@@ -688,5 +770,38 @@ mod tests {
         assert_eq!(list[0].line, 3);
         assert_eq!(list[0].column, 5);
         assert_eq!(list[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn parses_definition_array_and_location_link() {
+        let array = json!([
+            {
+                "uri": "file:///D:/p/util.h",
+                "range": { "start": { "line": 9, "character": 4 }, "end": { "line": 9, "character": 8 } }
+            }
+        ]);
+        let list = parse_definition(&array);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, PathBuf::from(r"D:\p\util.h"));
+        assert_eq!((list[0].line, list[0].column), (10, 5));
+
+        let link = json!({
+            "targetUri": "file:///D:/p/impl.cpp",
+            "targetRange": { "start": { "line": 0, "character": 2 }, "end": { "line": 0, "character": 5 } }
+        });
+        let list = parse_definition(&link);
+        assert_eq!(list[0].path, PathBuf::from(r"D:\p\impl.cpp"));
+        assert_eq!((list[0].line, list[0].column), (1, 3));
+
+        let single = json!({
+            "uri": "file:///D:/p/main.cpp",
+            "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 4, "character": 1 } }
+        });
+        let list = parse_definition(&single);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, PathBuf::from(r"D:\p\main.cpp"));
+        assert_eq!((list[0].line, list[0].column), (5, 1));
+
+        assert!(parse_definition(&Value::Null).is_empty());
     }
 }

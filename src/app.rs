@@ -1110,6 +1110,7 @@ impl FrameApp {
             return;
         };
         lsp.poll();
+        let definitions = lsp.take_definitions();
         if lsp.initialized {
             for doc in &self.documents {
                 if matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
@@ -1119,6 +1120,16 @@ impl FrameApp {
         }
         if lsp.alive {
             ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        if let Some(loc) = definitions.first() {
+            self.open_file(loc.path.clone());
+            let key = lsp::path_key(&loc.path);
+            if let Some(doc) = self.documents.get_mut(self.active_doc) {
+                if lsp::path_key(&doc.path) == key {
+                    doc.goto_line = Some(loc.line);
+                    doc.goto_column = Some(loc.column);
+                }
+            }
         }
     }
 
@@ -1203,6 +1214,19 @@ impl FrameApp {
         if let Some(doc) = self.documents.get_mut(self.active_doc) {
             doc.goto_line = Some(diagnostic.line);
         }
+    }
+
+    pub fn request_definition(&mut self) -> bool {
+        let Some(doc) = self.documents.get(self.active_doc) else {
+            return false;
+        };
+        if !matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+            return false;
+        }
+        self.lsp
+            .as_mut()
+            .map(|lsp| lsp.request_definition(&doc.path, doc.caret_line, doc.caret_column))
+            .unwrap_or(false)
     }
 
     pub fn is_preview_running(&self) -> bool {
@@ -1657,6 +1681,9 @@ impl eframe::App for FrameApp {
             if let Some(line) = line {
                 self.toggle_breakpoint(line);
             }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::F12)) {
+            self.request_definition();
         }
         if self.screen == Screen::Project
             && self.mode == Mode::Widgets

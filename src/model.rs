@@ -127,7 +127,9 @@ pub struct Document {
     pub saved: String,
     pub dirty: bool,
     pub caret_line: usize,
+    pub caret_column: usize,
     pub goto_line: Option<usize>,
+    pub goto_column: Option<usize>,
 }
 
 impl Document {
@@ -145,7 +147,9 @@ impl Document {
             text,
             dirty: false,
             caret_line: 1,
+            caret_column: 1,
             goto_line: None,
+            goto_column: None,
         }
     }
 

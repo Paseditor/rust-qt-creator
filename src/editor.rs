@@ -13,6 +13,7 @@ const TEXT_LEFT: f32 = 60.0;
 pub struct EditorOutput {
     pub changed: bool,
     pub gutter_line: Option<usize>,
+    pub caret: (usize, usize),
 }
 
 pub fn line_at(top: f32, y: f32) -> usize {
@@ -21,6 +22,20 @@ pub fn line_at(top: f32, y: f32) -> usize {
     } else {
         ((y - top) / LINE_HEIGHT).floor() as usize + 1
     }
+}
+
+pub fn line_column(text: &str, index: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    for ch in text.chars().take(index) {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 fn fmt(color: Color32) -> egui::TextFormat {
@@ -252,7 +267,7 @@ pub fn code_editor(
     caret_line: &mut usize,
     diagnostics: &[Diagnostic],
     breakpoints: &[usize],
-    goto_line: Option<usize>,
+    goto: Option<(usize, usize)>,
 ) -> EditorOutput {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
@@ -322,7 +337,7 @@ pub fn code_editor(
                 egui::vec2(width - TEXT_LEFT, height),
             );
             let visible_rows = (height / LINE_HEIGHT).ceil().max(1.0) as usize + 1;
-            let changed = ui
+            let (changed, caret) = ui
                 .scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
                     ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
                     let font: FontId = theme::mono(13.0);
@@ -342,20 +357,30 @@ pub fn code_editor(
                         .layouter(&mut layouter)
                         .show(ui);
                     let mut out = out;
+                    let mut caret = (*caret_line, 1);
                     if let Some(range) = out.cursor_range {
-                        let idx = range.primary.index.0;
-                        if goto_line.is_none() {
-                            *caret_line =
-                                text.chars().take(idx).filter(|c| *c == '\n').count() + 1;
+                        if goto.is_none() {
+                            let idx = range.primary.index.0;
+                            let (line, column) = line_column(text, idx);
+                            *caret_line = line;
+                            caret = (line, column);
                         }
                     }
-                    if let Some(line) = goto_line {
-                        let index: usize = text
+                    if let Some((line, column)) = goto {
+                        let start: usize = text
                             .split('\n')
                             .take(line.saturating_sub(1))
                             .map(|part| part.chars().count() + 1)
                             .sum();
-                        let index = index.min(text.chars().count());
+                        let line_len = text
+                            .split('\n')
+                            .nth(line.saturating_sub(1))
+                            .map(|part| part.chars().count())
+                            .unwrap_or(0);
+                        let index = start + column.saturating_sub(1);
+                        let index = index
+                            .min(start + line_len)
+                            .min(text.chars().count());
                         out.state
                             .cursor
                             .set_char_range(Some(egui::text::CCursorRange::one(
@@ -364,16 +389,18 @@ pub fn code_editor(
                         out.state.store(ui.ctx(), out.response.id);
                         out.response.request_focus();
                         *caret_line = line;
+                        caret = (line, column);
                     }
                     if !diagnostics.is_empty() {
                         draw_diagnostics(ui, edit_rect, text, diagnostics);
                     }
-                    out.response.changed()
+                    (out.response.changed(), caret)
                 })
                 .inner;
             EditorOutput {
                 changed,
                 gutter_line,
+                caret,
             }
         })
         .inner
@@ -451,5 +478,11 @@ mod tests {
         assert_eq!(line_at(100.0, 121.0), 1);
         assert_eq!(line_at(100.0, 122.0), 2);
         assert_eq!(line_at(100.0, 99.0), 0);
+    }
+
+    #[test]
+    fn line_column_from_index() {
+        assert_eq!(line_column("ab\ncd", 4), (2, 2));
+        assert_eq!(line_column("ab\ncd", 0), (1, 1));
     }
 }

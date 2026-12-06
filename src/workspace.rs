@@ -48,6 +48,9 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     };
     let lang = doc.kind.lang();
     let breakable = matches!(doc.kind, FileKind::Cpp | FileKind::Header);
+    let goto = doc
+        .goto_line
+        .map(|line| (line, doc.goto_column.unwrap_or(1)));
     let output = editor::code_editor(
         ui,
         &mut doc.text,
@@ -55,11 +58,12 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         &mut doc.caret_line,
         &diagnostics,
         &breakpoints,
-        doc.goto_line,
+        goto,
     );
-    if doc.goto_line.is_some() {
-        doc.goto_line = None;
-    }
+    doc.caret_line = output.caret.0;
+    doc.caret_column = output.caret.1;
+    doc.goto_line = None;
+    doc.goto_column = None;
     if output.changed {
         doc.dirty = true;
     }
@@ -106,8 +110,22 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         };
         let lang = doc.kind.lang();
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-            let output =
-                editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], &[], None);
+            let goto = doc
+                .goto_line
+                .map(|line| (line, doc.goto_column.unwrap_or(1)));
+            let output = editor::code_editor(
+                ui,
+                &mut doc.text,
+                lang,
+                &mut doc.caret_line,
+                &[],
+                &[],
+                goto,
+            );
+            doc.caret_line = output.caret.0;
+            doc.caret_column = output.caret.1;
+            doc.goto_line = None;
+            doc.goto_column = None;
             if output.changed {
                 doc.dirty = true;
             }
@@ -484,8 +502,22 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     let index = app.active_doc;
     if let Some(doc) = app.documents.get_mut(index) {
         let lang = doc.kind.lang();
-        let output =
-            editor::code_editor(ui, &mut doc.text, lang, &mut doc.caret_line, &[], &[], None);
+        let goto = doc
+            .goto_line
+            .map(|line| (line, doc.goto_column.unwrap_or(1)));
+        let output = editor::code_editor(
+            ui,
+            &mut doc.text,
+            lang,
+            &mut doc.caret_line,
+            &[],
+            &[],
+            goto,
+        );
+        doc.caret_line = output.caret.0;
+        doc.caret_column = output.caret.1;
+        doc.goto_line = None;
+        doc.goto_column = None;
         if output.changed {
             doc.dirty = true;
         }
