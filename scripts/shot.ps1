@@ -92,6 +92,8 @@ if ($ClickX -ge 0 -and $ClickY -ge 0) {
 }
 
 if ($Click2X -ge 0 -and $Click2Y -ge 0) {
+    [WinShot]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds 200
     $cp2 = New-Object WinShot+POINT
     $cp2.X = $Click2X; $cp2.Y = $Click2Y
     [WinShot]::ClientToScreen($h, [ref]$cp2) | Out-Null
@@ -103,6 +105,8 @@ if ($Click2X -ge 0 -and $Click2Y -ge 0) {
 }
 
 if ($Click3X -ge 0 -and $Click3Y -ge 0) {
+    [WinShot]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds 200
     $cp3 = New-Object WinShot+POINT
     $cp3.X = $Click3X; $cp3.Y = $Click3Y
     [WinShot]::ClientToScreen($h, [ref]$cp3) | Out-Null
