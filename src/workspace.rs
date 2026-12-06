@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 
 use crate::app::{DesignerGesture, DesignerView, FrameApp};
+use crate::debug::{DebugState, DebugStep};
 use crate::designer::{self, LayoutKind};
 use crate::editor;
 use crate::model::{FileKind, Mode};
@@ -1221,4 +1222,198 @@ fn snap_geometry(
         round(geometry.2).max(8),
         round(geometry.3).max(8),
     )
+}
+
+fn debug_button(ui: &egui::Ui, p: &egui::Painter, rect: Rect, label: &str, enabled: bool) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with(("debug-btn", label)),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.rect_filled(rect, CornerRadius::same(5), FIELD);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    let color = if !enabled {
+        QUIET
+    } else if resp.hovered() {
+        TEXT
+    } else {
+        SUB
+    };
+    p.text(rect.center(), Align2::CENTER_CENTER, label, mono(11.0), color);
+    enabled && resp.clicked()
+}
+
+pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
+    let r = ui.available_rect_before_wrap();
+    let p = ui.painter().clone();
+    let pad = 12.0;
+    let mut y = r.top();
+
+    let header = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 36.0));
+    p.text(
+        Pos2::new(r.left() + pad, header.center().y),
+        Align2::LEFT_CENTER,
+        "Отладка",
+        mono_medium(13.0),
+        SUB,
+    );
+    let close = Rect::from_min_size(
+        Pos2::new(r.right() - pad - 20.0, header.center().y - 10.0),
+        Vec2::new(20.0, 20.0),
+    );
+    let cr = ui.interact(close, ui.scope_id().with("debug-close"), Sense::click());
+    if cr.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        mono(13.0),
+        if cr.hovered() { TEXT } else { QUIET },
+    );
+    if cr.clicked() {
+        app.debug_visible = false;
+    }
+    p.line_segment(
+        [header.left_bottom(), header.right_bottom()],
+        Stroke::new(1.0, LINE),
+    );
+    y += header.height() + 10.0;
+
+    let state = app.debug_state();
+    let (label, color) = match state {
+        None => ("Не запущено", QUIET),
+        Some(DebugState::Starting) => ("Запуск…", AMBER),
+        Some(DebugState::Running) => ("Выполняется", GREEN),
+        Some(DebugState::Paused) => ("Пауза", AMBER),
+        Some(DebugState::Exited) => ("Завершено", ERROR),
+    };
+    p.text(
+        Pos2::new(r.left() + pad, y + 9.0),
+        Align2::LEFT_CENTER,
+        label,
+        mono(11.0),
+        color,
+    );
+    y += 22.0;
+
+    let reason = app
+        .debug
+        .as_ref()
+        .map(|session| session.status.clone())
+        .unwrap_or_default();
+    if !reason.is_empty() {
+        p.text(
+            Pos2::new(r.left() + pad, y + 8.0),
+            Align2::LEFT_CENTER,
+            &reason,
+            mono(11.0),
+            QUIET,
+        );
+        y += 18.0;
+    }
+
+    let gap = 6.0;
+    let bh = 26.0;
+    let bw = ((r.width() - pad * 2.0 - gap * 2.0) / 3.0).max(40.0);
+    let paused = state == Some(DebugState::Paused);
+    let running = state == Some(DebugState::Running);
+    let has_session = state.is_some();
+
+    let at = |index: usize, top: f32| {
+        Rect::from_min_size(
+            Pos2::new(r.left() + pad + index as f32 * (bw + gap), top),
+            Vec2::new(bw, bh),
+        )
+    };
+
+    if debug_button(ui, &p, at(0, y), "Продолжить", paused) {
+        app.debug_continue();
+    }
+    if debug_button(ui, &p, at(1, y), "Пауза", running) {
+        app.debug_pause();
+    }
+    if debug_button(ui, &p, at(2, y), "Стоп", has_session) {
+        app.stop_debug();
+    }
+    y += bh + gap;
+
+    if debug_button(ui, &p, at(0, y), "Шаг", paused) {
+        app.debug_step(DebugStep::Over);
+    }
+    if debug_button(ui, &p, at(1, y), "Внутрь", paused) {
+        app.debug_step(DebugStep::Into);
+    }
+    if debug_button(ui, &p, at(2, y), "Выйти", paused) {
+        app.debug_step(DebugStep::Out);
+    }
+    y += bh + 14.0;
+
+    p.text(
+        Pos2::new(r.left() + pad, y),
+        Align2::LEFT_CENTER,
+        "Стек",
+        mono(11.0),
+        SUB,
+    );
+    y += 20.0;
+
+    let frames = app.debug_frames().to_vec();
+    if frames.is_empty() {
+        p.text(
+            Pos2::new(r.left() + pad, y + 9.0),
+            Align2::LEFT_CENTER,
+            "Нет кадров",
+            mono(11.0),
+            QUIET,
+        );
+        return;
+    }
+    let mut clicked = None;
+    for frame in &frames {
+        let row = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 20.0));
+        let resp = ui.interact(
+            row,
+            ui.scope_id().with(("debug-frame", frame.level)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            p.rect_filled(row, 0, SELECT);
+        }
+        let file = frame
+            .file
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let location = match frame.line {
+            Some(line) => format!("{file}:{line}"),
+            None => file,
+        };
+        let text = format!("#{} {}  {}", frame.level, frame.function, location);
+        p.text(
+            Pos2::new(row.left() + pad, row.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            mono(11.0),
+            if resp.hovered() { TEXT } else { SUB },
+        );
+        if resp.clicked() {
+            clicked = Some(frame.clone());
+        }
+        y += 20.0;
+    }
+    if let Some(frame) = clicked {
+        app.debug_goto_frame(&frame);
+    }
 }

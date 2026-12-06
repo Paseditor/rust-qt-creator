@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::build::{BuildJob, PreviewJob};
+use crate::debug::{self, DebugState, DebugStep};
 use crate::designer::{self, Hit, LayoutKind, UiDesigner, WidgetKind};
 use crate::lsp::{self, Diagnostic, LspClient};
 use crate::model::{Document, FileKind, Mode};
@@ -135,6 +136,11 @@ pub struct FrameApp {
     pub designer_gesture: Option<DesignerGesture>,
     pub designer_gesture_geom: Option<(i32, i32, i32, i32)>,
     pub lsp: Option<LspClient>,
+    pub debug: Option<debug::GdbSession>,
+    pub debug_visible: bool,
+    pub debug_frames: Vec<debug::Frame>,
+    pub breakpoints: Vec<(PathBuf, usize)>,
+    debug_output_seen: usize,
     pub start_error: Option<String>,
 }
 
@@ -199,6 +205,11 @@ impl FrameApp {
             designer_gesture: None,
             designer_gesture_geom: None,
             lsp: None,
+            debug: None,
+            debug_visible: false,
+            debug_frames: Vec::new(),
+            breakpoints: Vec::new(),
+            debug_output_seen: 0,
             start_error: None,
         };
 
@@ -225,6 +236,7 @@ impl FrameApp {
     pub fn open_project(&mut self, root: PathBuf) {
         self.stop_run();
         self.stop_preview();
+        self.stop_debug();
         self.stop_lsp();
         self.build_job = None;
         match Project::open(root.clone()) {
@@ -881,6 +893,175 @@ impl FrameApp {
         }
     }
 
+    pub fn start_debug(&mut self) {
+        if self.debug_active() {
+            self.debug_continue();
+            return;
+        }
+        if self
+            .debug
+            .as_ref()
+            .map(|session| session.state == DebugState::Exited)
+            .unwrap_or(false)
+        {
+            self.debug = None;
+        }
+        self.stop_preview();
+        self.stop_run();
+        let Some(project) = &self.project else {
+            return;
+        };
+        let target = project
+            .run_target
+            .clone()
+            .or_else(|| project::detect_run_target(&project.build_dir, &project.target_name()));
+        let Some(target) = target else {
+            self.message("Не найден exe. Соберите проект.".to_owned());
+            return;
+        };
+        let Some(kit) = &self.settings.kit else {
+            self.message("Не выбран комплект Qt.".to_owned());
+            return;
+        };
+        let path_env = env_with(&kit.qt_bin, &kit.make_bin);
+        let Some(gdb) = debug::find_gdb(Some(kit.make_bin.as_path())) else {
+            self.message("gdb не найден.".to_owned());
+            return;
+        };
+
+        self.debug_visible = true;
+        self.debug_frames.clear();
+        self.console.clear();
+        self.console_visible = true;
+        self.debug_output_seen = 0;
+        let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        match debug::GdbSession::start(gdb, target, dir, Some(path_env)) {
+            Ok(mut session) => {
+                for (path, line) in self.breakpoints.clone() {
+                    session.insert_breakpoint(&path, line);
+                }
+                session.run();
+                self.debug = Some(session);
+            }
+            Err(err) => self.message(format!("gdb: {err}")),
+        }
+    }
+
+    pub fn stop_debug(&mut self) {
+        if let Some(mut session) = self.debug.take() {
+            session.stop();
+            self.message("Отладка остановлена.".to_owned());
+        }
+        self.debug_frames.clear();
+    }
+
+    pub fn debug_active(&self) -> bool {
+        self.debug
+            .as_ref()
+            .map(|session| session.is_running() || session.state == DebugState::Paused)
+            .unwrap_or(false)
+    }
+
+    pub fn debug_continue(&mut self) {
+        if let Some(session) = &mut self.debug {
+            session.continue_();
+        }
+    }
+
+    pub fn debug_pause(&mut self) {
+        if let Some(session) = &mut self.debug {
+            session.pause();
+        }
+    }
+
+    pub fn debug_step(&mut self, step: DebugStep) {
+        if let Some(session) = &mut self.debug {
+            session.step(step);
+        }
+    }
+
+    pub fn debug_state(&self) -> Option<DebugState> {
+        self.debug.as_ref().map(|session| session.state)
+    }
+
+    pub fn debug_frames(&self) -> &[debug::Frame] {
+        &self.debug_frames
+    }
+
+    pub fn toggle_breakpoint(&mut self, line: usize) {
+        let Some(doc) = self.documents.get(self.active_doc) else {
+            return;
+        };
+        if !matches!(doc.kind, FileKind::Cpp | FileKind::Header) {
+            return;
+        }
+        let path = doc.path.clone();
+        let key = lsp::path_key(&path);
+        if self.breakpoints_for(&path).contains(&line) {
+            self.breakpoints.retain(|(saved, saved_line)| {
+                !(*saved_line == line && lsp::path_key(saved) == key)
+            });
+            if let Some(session) = &mut self.debug {
+                if let Some(bp) = session
+                    .breakpoints
+                    .iter()
+                    .find(|bp| bp.line == line && lsp::path_key(&bp.file) == key)
+                {
+                    let number = bp.number;
+                    session.delete_breakpoint(number);
+                }
+            }
+        } else {
+            self.breakpoints.push((path.clone(), line));
+            if let Some(session) = &mut self.debug {
+                session.insert_breakpoint(&path, line);
+            }
+        }
+    }
+
+    pub fn breakpoints_for(&self, path: &Path) -> Vec<usize> {
+        let key = lsp::path_key(path);
+        self.breakpoints
+            .iter()
+            .filter(|(saved, _)| lsp::path_key(saved) == key)
+            .map(|(_, line)| *line)
+            .collect()
+    }
+
+    pub fn debug_goto_frame(&mut self, frame: &debug::Frame) {
+        if let Some(file) = &frame.file {
+            self.open_file(file.clone());
+        }
+        if let Some(line) = frame.line {
+            if let Some(doc) = self.documents.get_mut(self.active_doc) {
+                doc.goto_line = Some(line);
+            }
+        }
+    }
+
+    fn drain_debug(&mut self, ctx: &egui::Context) {
+        let Some(session) = &mut self.debug else {
+            return;
+        };
+        let previous = session.state;
+        session.poll();
+        let state = session.state;
+        let lines = session.output[self.debug_output_seen..].to_vec();
+        self.debug_output_seen = session.output.len();
+        let frames = session.frames.clone();
+
+        for line in lines {
+            self.console.push(format!("gdb: {line}"));
+        }
+        self.debug_frames = frames;
+        if previous != DebugState::Exited && state == DebugState::Exited {
+            self.message("Программа завершена.".to_owned());
+        }
+        if state != DebugState::Exited {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.run_child.is_some()
     }
@@ -1426,6 +1607,7 @@ fn first_file(project: &Project, mode: Mode) -> Option<PathBuf> {
 impl Drop for FrameApp {
     fn drop(&mut self) {
         self.cleanup_embed();
+        self.stop_debug();
         self.stop_lsp();
         if let Some(target) = self.preview_target.take() {
             win32::kill_image(&target);
@@ -1446,6 +1628,7 @@ impl eframe::App for FrameApp {
         self.drain_preview(ui.ctx());
         self.check_run(ui.ctx());
         self.poll_lsp(ui.ctx());
+        self.drain_debug(ui.ctx());
 
         let ctrl = ui.input(|i| i.modifiers.ctrl);
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::O)) {
@@ -1457,6 +1640,15 @@ impl eframe::App for FrameApp {
         if ui.input(|i| i.key_pressed(egui::Key::F8)) {
             let direction = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
             self.next_problem(direction);
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+            let line = self
+                .documents
+                .get(self.active_doc)
+                .map(|doc| doc.caret_line);
+            if let Some(line) = line {
+                self.toggle_breakpoint(line);
+            }
         }
         if self.screen == Screen::Project
             && self.mode == Mode::Widgets
@@ -1541,6 +1733,21 @@ impl eframe::App for FrameApp {
                         .show(ui, |ui| ui::sidebar(self, ui));
                 }
 
+                if self.debug_visible && self.mode == Mode::Cpp {
+                    egui::Panel::right("debug-panel")
+                        .default_size(280.0)
+                        .min_size(220.0)
+                        .max_size(420.0)
+                        .resizable(true)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(crate::theme::RAIL)
+                                .inner_margin(egui::Margin::ZERO),
+                        )
+                        .show(ui, |ui| workspace::debug_panel(self, ui));
+                }
+
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(crate::theme::BG))
                     .show(ui, |ui| {
@@ -1593,6 +1800,28 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
         assert!(!app.documents[index].dirty);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn toggles_breakpoints_for_active_file() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("frame-bp-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "int main() { return 0; }\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path.clone());
+        assert!(app.breakpoints_for(&path).is_empty());
+        app.toggle_breakpoint(3);
+        assert_eq!(app.breakpoints_for(&path), vec![3]);
+        app.toggle_breakpoint(3);
+        assert!(app.breakpoints_for(&path).is_empty());
+
         let _ = fs::remove_dir_all(dir);
     }
 

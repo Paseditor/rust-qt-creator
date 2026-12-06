@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::app::{BuildState, ConsoleTab, FrameApp, Screen};
+use crate::debug::DebugState;
 use crate::lsp::Severity;
 use crate::model::{FileKind, Mode};
 use crate::settings::Kit;
@@ -142,8 +143,12 @@ fn actions(app: &mut FrameApp, ui: &mut egui::Ui, bar: &Rect) {
         egui::vec2(96.0, 32.0),
     );
     let search = Rect::from_min_size(
-        Pos2::new(build.left() - 8.0 - 94.0, cy - 16.0),
+        Pos2::new(build.left() - 8.0 - 94.0 - 90.0, cy - 16.0),
         egui::vec2(94.0, 32.0),
+    );
+    let debug = Rect::from_min_size(
+        Pos2::new(build.left() - 8.0 - 82.0, cy - 16.0),
+        egui::vec2(82.0, 32.0),
     );
 
     let sr = ui.interact(search, ui.scope_id().with("cmd"), Sense::click());
@@ -201,6 +206,36 @@ fn actions(app: &mut FrameApp, ui: &mut egui::Ui, bar: &Rect) {
         golos_medium(12.0),
         TEXT,
     );
+
+    let active = app.debug_active();
+    let dr = ui.interact(debug, ui.scope_id().with("debug"), Sense::click());
+    if dr.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    p.rect_filled(debug, CornerRadius::same(6), FIELD);
+    p.rect_stroke(
+        debug,
+        CornerRadius::same(6),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    if active {
+        p.circle_filled(Pos2::new(debug.left() + 12.0, cy), 3.0, ERROR);
+    }
+    p.text(
+        Pos2::new(debug.left() + 24.0, cy),
+        Align2::LEFT_CENTER,
+        if active { "Стоп" } else { "Отладка" },
+        golos_medium(12.0),
+        TEXT,
+    );
+    if dr.clicked() {
+        if app.debug_active() || app.debug_state() == Some(DebugState::Paused) {
+            app.stop_debug();
+        } else {
+            app.start_debug();
+        }
+    }
 
     let running = app.is_running();
     let pr = ui.interact(play, ui.scope_id().with("run"), Sense::click());
