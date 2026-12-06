@@ -982,6 +982,11 @@ pub fn tabs(app: &mut FrameApp, ui: &mut egui::Ui) {
         if let Some(doc) = app.documents.get(i) {
             app.mode = doc.kind.mode();
         }
+        if app.find_open {
+            // Matches and highlights belong to the now-active document.
+            app.refresh_matches();
+            app.find_index = 0;
+        }
     }
     if let Some(i) = close {
         app.close_doc(i);

@@ -272,6 +272,7 @@ pub fn code_editor(
     breakpoints: &[usize],
     goto: Option<(usize, usize)>,
     find_matches: &[(usize, usize)],
+    find_current: Option<usize>,
     focus_goto: bool,
 ) -> EditorOutput {
     let line_count = text.split('\n').count().max(1);
@@ -394,6 +395,18 @@ pub fn code_editor(
                                 egui::text::CCursor::new(index),
                             )));
                         out.state.store(ui.ctx(), out.response.id);
+                        // Without focus (find jumps) egui will not scroll to
+                        // the caret, so bring the target line into view.
+                        if !focus_goto {
+                            let target = Rect::from_min_size(
+                                Pos2::new(
+                                    edit_rect.left(),
+                                    rect.top() + (line - 1) as f32 * LINE_HEIGHT,
+                                ),
+                                egui::vec2(edit_rect.width(), LINE_HEIGHT),
+                            );
+                            ui.scroll_to_rect(target, Some(egui::Align::Center));
+                        }
                         // The find bar keeps the keyboard while open, so
                         // find jumps move the caret without stealing focus.
                         if focus_goto {
@@ -407,7 +420,7 @@ pub fn code_editor(
                         draw_diagnostics(ui, edit_rect, text, diagnostics);
                     }
                     if !find_matches.is_empty() {
-                        draw_find_matches(ui, edit_rect, text, find_matches);
+                        draw_find_matches(ui, edit_rect, text, find_matches, find_current);
                     }
                     (out.response.changed(), caret, caret_index)
                 })
@@ -456,6 +469,7 @@ fn draw_find_matches(
     rect: Rect,
     text: &str,
     matches: &[(usize, usize)],
+    current: Option<usize>,
 ) {
     let char_width = ui
         .painter()
@@ -464,37 +478,50 @@ fn draw_find_matches(
         .x
         .max(1.0);
     let lines: Vec<&str> = text.split('\n').collect();
+    // Byte offset of every line start; each hit is then O(log lines).
+    let mut line_starts = vec![0usize];
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        if *b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
     let painter = ui.painter();
     let color = Color32::from_rgba_unmultiplied(233, 183, 123, 45);
-    for (start, end) in matches {
+    let current_color = Color32::from_rgba_unmultiplied(233, 183, 123, 110);
+    for (idx, (start, end)) in matches.iter().enumerate() {
         if *end > text.len()
             || !text.is_char_boundary(*start)
             || !text.is_char_boundary(*end)
         {
             continue;
         }
-        // Byte offsets -> char indices, then reuse the line/column logic.
-        let (line, column) = line_column(text, text[..*start].chars().count());
-        let (end_line, end_column) = line_column(text, text[..*end].chars().count());
-        if line > lines.len() {
+        let line_idx = line_starts.partition_point(|&ls| ls <= *start) - 1;
+        if line_idx >= lines.len() {
             continue;
         }
-        let chars = lines[line - 1].chars().count();
+        let column = text[line_starts[line_idx]..*start].chars().count() + 1;
+        let end_idx = line_starts.partition_point(|&ls| ls <= *end) - 1;
+        let end_column = text[line_starts[end_idx]..*end].chars().count() + 1;
+        let chars = lines[line_idx].chars().count();
         let first = column.saturating_sub(1).min(chars);
-        let last = if end_line == line {
+        let last = if end_idx == line_idx {
             end_column.saturating_sub(1)
         } else {
             chars
         }
         .clamp(first, chars.max(first + 1));
-        let y = rect.top() + (line - 1) as f32 * LINE_HEIGHT;
+        let y = rect.top() + line_idx as f32 * LINE_HEIGHT;
         painter.rect_filled(
             Rect::from_min_size(
                 Pos2::new(rect.left() + first as f32 * char_width, y),
                 egui::vec2((last - first) as f32 * char_width, LINE_HEIGHT),
             ),
             0.0,
-            color,
+            if Some(idx) == current {
+                current_color
+            } else {
+                color
+            },
         );
     }
 }

@@ -47,6 +47,11 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     } else {
         Vec::new()
     };
+    let find_current = if app.find_open {
+        Some(app.find_index)
+    } else {
+        None
+    };
     let focus_goto = !app.find_open;
     let Some(doc) = app.documents.get_mut(index) else {
         empty_state(ui, "Нет открытых файлов");
@@ -66,6 +71,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         &breakpoints,
         goto,
         &find_ranges,
+        find_current,
         focus_goto,
     );
     doc.caret_line = output.caret.0;
@@ -123,6 +129,17 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         );
     }
     let focus_goto = !app.find_open;
+    let find_ranges: Vec<(usize, usize)> = if app.find_open {
+        app.find_matches.iter().map(|m| (m.start, m.end)).collect()
+    } else {
+        Vec::new()
+    };
+    let find_current = if app.find_open {
+        Some(app.find_index)
+    } else {
+        None
+    };
+    let mut edited = false;
     {
         let Some(doc) = app.documents.get_mut(index) else {
             empty_state(ui, "Нет открытых файлов");
@@ -142,7 +159,8 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
                 &[],
                 &[],
                 goto,
-                &[],
+                &find_ranges,
+                find_current,
                 focus_goto,
             );
             doc.caret_line = output.caret.0;
@@ -152,7 +170,12 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
             if output.changed {
                 doc.dirty = true;
             }
+            edited = output.changed;
         });
+        if edited && app.find_open {
+            // Keep highlights and replace ranges in sync with typed text.
+            app.refresh_matches();
+        }
         app.update_hover(&path, None);
     }
     if show_preview {
@@ -525,6 +548,17 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
     let index = app.active_doc;
     let focus_goto = !app.find_open;
+    let find_ranges: Vec<(usize, usize)> = if app.find_open {
+        app.find_matches.iter().map(|m| (m.start, m.end)).collect()
+    } else {
+        Vec::new()
+    };
+    let find_current = if app.find_open {
+        Some(app.find_index)
+    } else {
+        None
+    };
+    let mut edited = false;
     if let Some(doc) = app.documents.get_mut(index) {
         let lang = doc.kind.lang();
         let goto = doc
@@ -538,7 +572,8 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
             &[],
             &[],
             goto,
-            &[],
+            &find_ranges,
+            find_current,
             focus_goto,
         );
         doc.caret_line = output.caret.0;
@@ -549,7 +584,11 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
         if output.changed {
             doc.dirty = true;
         }
+        edited = output.changed;
         app.update_hover(&path, None);
+    }
+    if edited && app.find_open {
+        app.refresh_matches();
     }
 }
 

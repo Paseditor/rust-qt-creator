@@ -276,6 +276,7 @@ impl FrameApp {
         self.stop_debug();
         self.stop_lsp();
         self.build_job = None;
+        self.close_find();
         match Project::open(root.clone()) {
             Ok(mut project) => {
                 let saved = self.settings.project_settings(&project.root);
@@ -411,6 +412,7 @@ impl FrameApp {
             return;
         }
         self.close_completion();
+        self.close_find();
         let path = self.documents[index].path.clone();
         if let Some(lsp) = &mut self.lsp {
             lsp.close_document(&path);
@@ -450,6 +452,7 @@ impl FrameApp {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.close_completion();
+        self.close_find();
         self.mode = mode;
         if let Some(index) = self
             .documents
@@ -1302,7 +1305,23 @@ impl FrameApp {
         self.completion_pos = None;
     }
 
+    /// Find lives in the code editors only — not on Start, not on the
+    /// Widgets designer canvas (XML view of a `.ui` file is fine).
+    fn can_find(&self) -> bool {
+        if self.screen != Screen::Project {
+            return false;
+        }
+        match self.documents.get(self.active_doc).map(|doc| doc.kind) {
+            Some(FileKind::Cpp | FileKind::Header | FileKind::Qml | FileKind::Js) => true,
+            Some(FileKind::Ui) => self.designer_view == DesignerView::Xml,
+            _ => false,
+        }
+    }
+
     pub fn open_find(&mut self) {
+        if !self.can_find() {
+            return;
+        }
         self.close_completion();
         self.find_open = true;
         self.find_focus = true;
@@ -1361,6 +1380,7 @@ impl FrameApp {
             if doc.text.is_char_boundary(m.start)
                 && doc.text.is_char_boundary(m.end)
                 && m.end <= doc.text.len()
+                && &doc.text[m.start..m.end] != self.find_replace.as_str()
             {
                 doc.text.replace_range(m.start..m.end, &self.find_replace);
                 doc.dirty = true;
@@ -1909,17 +1929,21 @@ pub fn find_matches(text: &str, query: &str) -> Vec<FindMatch> {
     if query.is_empty() {
         return matches;
     }
+    // Byte offset of every line start, so each hit costs O(log lines)
+    // instead of a full scan back to the start of the text.
+    let mut line_starts = vec![0usize];
+    for (i, b) in text.as_bytes().iter().enumerate() {
+        if *b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
     for (start, _) in text.match_indices(query) {
-        let before = &text[..start];
-        let line = before.matches('\n').count() + 1;
-        let column = match before.rfind('\n') {
-            Some(pos) => text[pos + 1..start].chars().count() + 1,
-            None => before.chars().count() + 1,
-        };
+        let line_idx = line_starts.partition_point(|&ls| ls <= start) - 1;
+        let column = text[line_starts[line_idx]..start].chars().count() + 1;
         matches.push(FindMatch {
             start,
             end: start + query.len(),
-            line,
+            line: line_idx + 1,
             column,
         });
     }
@@ -2003,6 +2027,7 @@ impl eframe::App for FrameApp {
         }
         if ui
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+            && self.can_find()
         {
             self.open_find();
         }
@@ -2238,9 +2263,11 @@ impl eframe::App for FrameApp {
                             );
                             if ui.button("↑").clicked() {
                                 self.find_next(-1);
+                                self.find_focus = true;
                             }
                             if ui.button("↓").clicked() {
                                 self.find_next(1);
+                                self.find_focus = true;
                             }
                             if ui.button("×").clicked() {
                                 self.close_find();
@@ -2256,9 +2283,11 @@ impl eframe::App for FrameApp {
                             );
                             if ui.button("Заменить").clicked() {
                                 self.replace_current();
+                                self.find_focus = true;
                             }
                             if ui.button("Все").clicked() {
                                 self.replace_all_matches();
+                                self.find_focus = true;
                             }
                         });
                     });
@@ -2567,6 +2596,40 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_maps_multibyte_lines() {
+        let matches = find_matches("aé\nfoo", "foo");
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].line, matches[0].column), (2, 1));
+    }
+
+    #[test]
+    fn replace_current_noop_keeps_clean() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-find-noop-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.cpp");
+        fs::write(&path, "aa\n").unwrap();
+
+        let mut app = FrameApp::new();
+        app.open_file(path.clone());
+        app.screen = Screen::Project;
+        app.find_query = "a".to_owned();
+        app.find_replace = "a".to_owned();
+        app.open_find();
+        app.documents[app.active_doc].mark_saved();
+        app.replace_current();
+        assert_eq!(app.documents[app.active_doc].text, "aa\n");
+        assert!(!app.documents[app.active_doc].dirty);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn replace_current_clamps_index_and_replace_all_jumps() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2582,6 +2645,7 @@ mod tests {
 
         let mut app = FrameApp::new();
         app.open_file(path.clone());
+        app.screen = Screen::Project;
         app.find_query = "one".to_owned();
         app.find_replace = "x".to_owned();
         app.open_find();
