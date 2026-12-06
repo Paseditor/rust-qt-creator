@@ -48,16 +48,23 @@ pub fn branch(root: &Path) -> Option<String> {
     }
 }
 
-/// All changed files from `git status --porcelain`.
+/// True when the `git` executable exists and runs at all (`--version`
+/// needs no repository).
+pub fn available() -> bool {
+    run(Path::new("."), &["--version"]).is_ok()
+}
+
+/// All changed files from `git status --porcelain`; the error (missing
+/// git, dubious ownership, …) is shown in the panel instead of masquerading
+/// as "no changes".
 // ponytail: quotePath=false keeps Cyrillic paths raw instead of quoted
 // octal escapes, which stage/unstage/diff could not resolve.
-pub fn status(root: &Path) -> Vec<GitEntry> {
+pub fn status(root: &Path) -> Result<Vec<GitEntry>, String> {
     let out = run(
         root,
         &["-c", "core.quotePath=false", "status", "--porcelain"],
-    )
-    .unwrap_or_default();
-    parse_status(&out)
+    )?;
+    Ok(parse_status(&out))
 }
 
 /// Parses `git status --porcelain`: two status chars, one space, then the
@@ -65,18 +72,17 @@ pub fn status(root: &Path) -> Vec<GitEntry> {
 fn parse_status(text: &str) -> Vec<GitEntry> {
     let mut entries = Vec::new();
     for line in text.lines() {
-        // Shortest valid row is `XY p` (4 chars); the 3-char prefix is ASCII,
-        // so byte slicing is safe even for non-ASCII paths.
-        if line.len() < 4 {
+        // Shortest valid row is `XY p`; the prefix is ASCII, so byte
+        // slicing is safe even for non-ASCII paths.
+        let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
             continue;
-        }
-        let rest = &line[3..];
+        };
         let path = match rest.find(" -> ") {
             Some(pos) => &rest[pos + 4..],
             None => rest,
         };
         entries.push(GitEntry {
-            code: line[..2].to_owned(),
+            code: code.to_owned(),
             path: PathBuf::from(path),
         });
     }
@@ -102,9 +108,15 @@ pub fn unstage(root: &Path, path: &Path) -> Result<(), String> {
     run(root, &["reset", "HEAD", "--", &path.to_string_lossy()]).map(|_| ())
 }
 
-/// Full diff of one path against HEAD (staged and unstaged changes).
+/// Diff of one path against HEAD (staged and unstaged changes). A
+/// repository without commits has no HEAD, so staged new files fall back
+/// to the index diff.
 pub fn diff(root: &Path, path: &Path) -> Result<String, String> {
-    run(root, &["diff", "HEAD", "--", &path.to_string_lossy()])
+    let args = ["diff", "HEAD", "--", &path.to_string_lossy()];
+    match run(root, &args) {
+        Ok(text) => Ok(text),
+        Err(_) => run(root, &["diff", "--cached", "--", &path.to_string_lossy()]),
+    }
 }
 
 /// Commits the staged index; empty messages are rejected before git runs.
@@ -162,10 +174,47 @@ mod tests {
         }
         fs::write(dir.join("тест.txt"), "x\n").unwrap();
 
-        let entries = status(&dir);
+        let entries = status(&dir).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].code, "??");
         assert_eq!(entries[0].path, PathBuf::from("тест.txt"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn diff_falls_back_to_cached_on_unborn_head() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "frame-git-diff-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let init = Command::new("git")
+            .current_dir(&dir)
+            .args(["init"])
+            .output()
+            .unwrap();
+        if !init.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return; // no usable git: nothing to assert
+        }
+        let path = dir.join("тест.txt");
+        fs::write(&path, "привет\n").unwrap();
+        // `git add` needs no identity, so this works in a fresh repo
+        // whose HEAD is unborn.
+        let added = Command::new("git")
+            .current_dir(&dir)
+            .args(["add", "--", "тест.txt"])
+            .output()
+            .unwrap();
+        assert!(added.status.success());
+
+        // `git diff HEAD` fails on an unborn HEAD; the index diff answers.
+        let text = diff(&dir, Path::new("тест.txt")).unwrap();
+        assert!(text.contains("привет"), "diff: {text}");
         let _ = fs::remove_dir_all(dir);
     }
 

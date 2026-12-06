@@ -1567,12 +1567,26 @@ impl FrameApp {
             self.git_entries.clear();
             self.git_selected = None;
             self.git_diff.clear();
+            // "Not a repository" is a normal state; a missing git binary
+            // is an error the user can act on.
+            if !git::available() {
+                self.git_error = Some("git не найден".to_owned());
+            }
             return;
         };
         self.git_branch = git::branch(&repo);
-        self.git_entries = git::status(&repo);
-        // A successful refresh supersedes any earlier failure.
-        self.git_error = None;
+        match git::status(&repo) {
+            Ok(entries) => {
+                self.git_entries = entries;
+                // A fully successful refresh supersedes any earlier failure.
+                self.git_error = None;
+            }
+            Err(err) => {
+                // A failed status must not masquerade as "no changes".
+                self.git_entries.clear();
+                self.git_error = Some(err);
+            }
+        }
         match self.git_selected {
             Some(index) if index < self.git_entries.len() => self.git_diff_selected(),
             _ => {
@@ -1616,6 +1630,16 @@ impl FrameApp {
         let Some(repo) = self.git_repo.clone() else {
             return;
         };
+        // Untracked files are not in the index: unstaging is a no-op, not
+        // an error.
+        if self
+            .git_entries
+            .get(index)
+            .map(|entry| entry.code == "??")
+            .unwrap_or(true)
+        {
+            return;
+        }
         match git::unstage(&repo, &path) {
             Ok(()) => {
                 self.git_error = None;
@@ -1629,6 +1653,8 @@ impl FrameApp {
     /// HEAD version, so they show a placeholder instead of an empty diff.
     pub fn git_diff_selected(&mut self) {
         self.git_diff.clear();
+        // A new selection supersedes any earlier failure.
+        self.git_error = None;
         let Some(index) = self.git_selected else {
             return;
         };

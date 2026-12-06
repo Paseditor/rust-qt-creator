@@ -1397,109 +1397,140 @@ fn build_errors(app: &mut FrameApp, ui: &mut egui::Ui) {
 }
 
 pub fn git_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Git").font(golos_medium(13.0)).color(TEXT));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("×").clicked() {
-                app.git_open = false;
-            }
-        });
-    });
-
-    if app.git_repo.is_none() {
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("Проект не является Git-репозиторием")
-                .font(golos_medium(12.0))
-                .color(QUIET),
-        );
-        return;
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let branch = app.git_branch.clone().unwrap_or_else(|| "—".to_owned());
-        ui.label(egui::RichText::new(branch).font(mono(12.0)).color(SUB));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Обновить").clicked() {
-                app.refresh_git();
-            }
-        });
-    });
-
-    ui.add_space(8.0);
-    let mut picked: Option<usize> = None;
+    // One outer scroll: with a tall console or a small window the panel
+    // shrinks to ~100 px, and without it the commit button clips.
     egui::ScrollArea::vertical()
-        .id_salt("git-files")
-        .max_height(150.0)
+        .id_salt("git-panel-body")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if app.git_entries.is_empty() {
+            ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Нет изменений")
-                        .font(mono(11.0))
+                    egui::RichText::new("Git")
+                        .font(golos_medium(13.0))
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("×").clicked() {
+                        app.git_open = false;
+                    }
+                });
+            });
+
+            if app.git_repo.is_none() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Проект не является Git-репозиторием")
+                        .font(golos_medium(12.0))
                         .color(QUIET),
                 );
                 return;
             }
-            for (index, entry) in app.git_entries.iter().enumerate() {
-                let label = format!("{}  {}", entry.code, entry.path.display());
-                let resp = ui.selectable_label(
-                    app.git_selected == Some(index),
-                    egui::RichText::new(label).font(mono(11.0)).color(TEXT),
-                );
-                if resp.clicked() {
-                    picked = Some(index);
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let branch = app.git_branch.clone().unwrap_or_else(|| "—".to_owned());
+                ui.label(egui::RichText::new(branch).font(mono(12.0)).color(SUB));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Обновить").clicked() {
+                        app.refresh_git();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            let mut picked: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("git-files")
+                .max_height(150.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if app.git_entries.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if app.git_error.is_some() {
+                                "Статус недоступен"
+                            } else {
+                                "Нет изменений"
+                            })
+                            .font(mono(11.0))
+                            .color(QUIET),
+                        );
+                        return;
+                    }
+                    for (index, entry) in app.git_entries.iter().enumerate() {
+                        let label = format!("{}  {}", entry.code, entry.path.display());
+                        let resp = ui.selectable_label(
+                            app.git_selected == Some(index),
+                            egui::RichText::new(label).font(mono(11.0)).color(TEXT),
+                        );
+                        if resp.clicked() {
+                            picked = Some(index);
+                        }
+                    }
+                });
+            if let Some(index) = picked {
+                app.git_selected = Some(index);
+                app.git_diff_selected();
+            }
+
+            ui.add_space(4.0);
+            // Untracked files are not in the index: unstaging them is a
+            // no-op, so the button stays disabled instead of turning red.
+            let unstaged_ok = app
+                .git_selected
+                .and_then(|index| app.git_entries.get(index))
+                .map(|entry| entry.code != "??")
+                .unwrap_or(false);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(app.git_selected.is_some(), |ui| {
+                    if ui.button("Индексировать").clicked() {
+                        app.git_stage_selected();
+                    }
+                });
+                ui.add_enabled_ui(unstaged_ok, |ui| {
+                    if ui.button("Снять с индекса").clicked() {
+                        app.git_unstage_selected();
+                    }
+                });
+            });
+
+            // Commit controls sit above the diff so a tall diff preview
+            // never pushes them out of the panel.
+            ui.add_space(8.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.git_message)
+                    .hint_text("Сообщение коммита")
+                    .id_salt("git-message")
+                    .desired_width(ui.available_width())
+                    .font(mono(11.0)),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!app.git_message.trim().is_empty(), |ui| {
+                if ui.button("Закоммитить").clicked() {
+                    app.git_commit();
                 }
+            });
+
+            if let Some(err) = app.git_error.clone() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).font(mono(11.0)).color(ERROR));
             }
+
+            ui.add_space(8.0);
+            let total = app.git_diff.lines().count();
+            egui::ScrollArea::vertical()
+                .id_salt("git-diff")
+                .max_height(180.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // ponytail: render cap, a huge diff would stall the frame
+                    for line in app.git_diff.lines().take(2000) {
+                        ui.label(egui::RichText::new(line).font(mono(10.0)).color(SUB));
+                    }
+                    if total > 2000 {
+                        ui.label(egui::RichText::new("…").font(mono(10.0)).color(QUIET));
+                    }
+                });
         });
-    if let Some(index) = picked {
-        app.git_selected = Some(index);
-        app.git_diff_selected();
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(app.git_selected.is_some(), |ui| {
-            if ui.button("Индексировать").clicked() {
-                app.git_stage_selected();
-            }
-            if ui.button("Снять с индекса").clicked() {
-                app.git_unstage_selected();
-            }
-        });
-    });
-
-    ui.add_space(8.0);
-    egui::ScrollArea::vertical()
-        .id_salt("git-diff")
-        .max_height(180.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for line in app.git_diff.lines() {
-                ui.label(egui::RichText::new(line).font(mono(10.0)).color(SUB));
-            }
-        });
-
-    ui.add_space(8.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut app.git_message)
-            .hint_text("Сообщение коммита")
-            .id_salt("git-message")
-            .desired_width(ui.available_width())
-            .font(mono(11.0)),
-    );
-    ui.add_space(4.0);
-    ui.add_enabled_ui(!app.git_message.trim().is_empty(), |ui| {
-        if ui.button("Закоммитить").clicked() {
-            app.git_commit();
-        }
-    });
-
-    if let Some(err) = app.git_error.clone() {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(err).font(mono(11.0)).color(ERROR));
-    }
 }
 
 pub fn settings_window(app: &mut FrameApp, ctx: &egui::Context) {
