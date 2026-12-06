@@ -1501,44 +1501,127 @@ pub fn debug_panel(app: &mut FrameApp, ui: &mut egui::Ui) {
             mono(11.0),
             QUIET,
         );
-        return;
-    }
-    let mut clicked = None;
-    for frame in &frames {
-        let row = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 20.0));
-        let resp = ui.interact(
-            row,
-            ui.scope_id().with(("debug-frame", frame.level)),
-            Sense::click(),
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            p.rect_filled(row, 0, SELECT);
+        y += 28.0;
+    } else {
+        let mut clicked = None;
+        for frame in &frames {
+            let row = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 20.0));
+            let resp = ui.interact(
+                row,
+                ui.scope_id().with(("debug-frame", frame.level)),
+                Sense::click(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                p.rect_filled(row, 0, SELECT);
+            }
+            let file = frame
+                .file
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let location = match frame.line {
+                Some(line) => format!("{file}:{line}"),
+                None => file,
+            };
+            let text = format!("#{} {}  {}", frame.level, frame.function, location);
+            p.text(
+                Pos2::new(row.left() + pad, row.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                mono(11.0),
+                if resp.hovered() { TEXT } else { SUB },
+            );
+            if resp.clicked() {
+                clicked = Some(frame.clone());
+            }
+            y += 20.0;
         }
-        let file = frame
-            .file
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let location = match frame.line {
-            Some(line) => format!("{file}:{line}"),
-            None => file,
-        };
-        let text = format!("#{} {}  {}", frame.level, frame.function, location);
+        if let Some(frame) = clicked {
+            app.debug_goto_frame(&frame);
+        }
+    }
+
+    y += 14.0;
+    p.text(
+        Pos2::new(r.left() + pad, y),
+        Align2::LEFT_CENTER,
+        "Переменные",
+        mono(11.0),
+        SUB,
+    );
+    y += 20.0;
+
+    let variables = app.debug_variables.clone();
+    if variables.is_empty() {
         p.text(
-            Pos2::new(row.left() + pad, row.center().y),
+            Pos2::new(r.left() + pad, y + 9.0),
             Align2::LEFT_CENTER,
-            text,
+            "Нет переменных",
             mono(11.0),
-            if resp.hovered() { TEXT } else { SUB },
+            QUIET,
         );
-        if resp.clicked() {
-            clicked = Some(frame.clone());
-        }
-        y += 20.0;
+        y += 18.0;
+    } else {
+        // ScrollArea shrinks to its content (≤160), so the measured rect
+        // gives the exact space the list took.
+        let area = Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), 160.0));
+        let mut list = ui.new_child(UiBuilder::new().max_rect(area));
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("debug-variables")
+            .max_height(160.0)
+            .show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for variable in &variables {
+                    ui.label(
+                        egui::RichText::new(format!("{} = {}", variable.name, variable.value))
+                            .font(mono(11.0))
+                            .color(TEXT),
+                    );
+                }
+            });
+        y += scroll.inner_rect.height();
     }
-    if let Some(frame) = clicked {
-        app.debug_goto_frame(&frame);
+    y += 14.0;
+
+    p.text(
+        Pos2::new(r.left() + pad, y),
+        Align2::LEFT_CENTER,
+        "Выражение",
+        mono(11.0),
+        SUB,
+    );
+    y += 20.0;
+
+    let field_w = (r.width() - pad * 2.0 - 80.0 - gap).max(40.0);
+    let field = Rect::from_min_size(Pos2::new(r.left() + pad, y), Vec2::new(field_w, 26.0));
+    let button = Rect::from_min_size(Pos2::new(field.right() + gap, y), Vec2::new(80.0, 26.0));
+
+    // Evaluate after painting: the field borrows app, so the call must wait.
+    let mut evaluate = false;
+    ui.put(
+        field,
+        egui::TextEdit::singleline(&mut app.watch_expr)
+            .hint_text("Выражение")
+            .id(egui::Id::unique("debug-watch-expr"))
+            .font(mono(11.0)),
+    );
+    if debug_button(ui, &p, button, "Вычислить", paused) {
+        evaluate = true;
+    }
+    y += 26.0 + 8.0;
+
+    if let Some(result) = &app.watch_result {
+        p.text(
+            Pos2::new(r.left() + pad, y + 8.0),
+            Align2::LEFT_CENTER,
+            result,
+            mono(11.0),
+            QUIET,
+        );
+    }
+    if evaluate {
+        app.debug_evaluate();
     }
 }

@@ -251,8 +251,6 @@ impl GdbSession {
         self.send(&format!("-break-delete {number}"));
     }
 
-    // ponytail: unused until the watch UI task wires it; remove the allow then
-    #[allow(dead_code)]
     pub fn evaluate(&mut self, expression: &str) {
         let expression = expression.trim();
         if expression.is_empty() {

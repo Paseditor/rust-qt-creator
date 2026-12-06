@@ -181,6 +181,9 @@ pub struct FrameApp {
     pub debug_frames: Vec<debug::Frame>,
     pub breakpoints: Vec<(PathBuf, usize)>,
     debug_output_seen: usize,
+    pub debug_variables: Vec<debug::Variable>,
+    pub watch_expr: String,
+    pub watch_result: Option<String>,
     pub start_error: Option<String>,
     pub hover_text: Option<(String, egui::Pos2)>,
     hover_cell: Option<(String, usize, usize, egui::Pos2, Instant)>,
@@ -286,6 +289,9 @@ impl FrameApp {
             debug_frames: Vec::new(),
             breakpoints: Vec::new(),
             debug_output_seen: 0,
+            debug_variables: Vec::new(),
+            watch_expr: String::new(),
+            watch_result: None,
             start_error: None,
             hover_text: None,
             hover_cell: None,
@@ -1095,6 +1101,9 @@ impl FrameApp {
             self.message("Отладка остановлена.".to_owned());
         }
         self.debug_frames.clear();
+        self.debug_variables.clear();
+        self.watch_expr.clear();
+        self.watch_result = None;
     }
 
     pub fn debug_active(&self) -> bool {
@@ -1128,6 +1137,24 @@ impl FrameApp {
 
     pub fn debug_frames(&self) -> &[debug::Frame] {
         &self.debug_frames
+    }
+
+    /// Evaluates the watch expression against the paused session; the
+    /// answer (or `Ошибка: …`) arrives via `poll` and is mirrored into
+    /// `watch_result` by `drain_debug`.
+    pub fn debug_evaluate(&mut self) {
+        let expression = self.watch_expr.trim().to_owned();
+        if expression.is_empty() {
+            return;
+        }
+        let Some(session) = &mut self.debug else {
+            return;
+        };
+        if session.state != DebugState::Paused {
+            return;
+        }
+        session.evaluate(&expression);
+        self.watch_result = None;
     }
 
     pub fn toggle_breakpoint(&mut self, line: usize) {
@@ -1201,6 +1228,16 @@ impl FrameApp {
             self.console.push(format!("gdb: {line}"));
         }
         self.debug_frames = frames;
+        // Variables and watch answers are only meaningful while paused.
+        if state == DebugState::Paused {
+            self.debug_variables = session.variables.clone();
+            if let Some(value) = &session.evaluated {
+                self.watch_result = Some(value.clone());
+            }
+        } else {
+            self.debug_variables.clear();
+            self.watch_result = None;
+        }
         if previous != DebugState::Exited && state == DebugState::Exited {
             self.message("Программа завершена.".to_owned());
         }
