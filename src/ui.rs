@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use crate::app::{BuildState, ConsoleTab, FrameApp, Screen};
 use crate::debug::DebugState;
-use crate::lsp::Severity;
+use crate::lsp::{path_key, Severity};
 use crate::model::{FileKind, Mode};
 use crate::settings::Kit;
 use crate::theme::*;
@@ -1269,48 +1269,52 @@ fn problems(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
     let root = app.project.as_ref().map(|project| project.root.clone());
     let mut jump = None;
-    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-    for (path, diagnostic) in &problems {
-        let relative = root
-            .as_ref()
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let color = match diagnostic.severity {
-            Severity::Error => ERROR,
-            Severity::Warning => AMBER,
-            Severity::Info | Severity::Hint => TEAL,
-        };
-        let message = diagnostic.message.replace('\n', " ");
-        let text = format!(
-            "● {relative}:{}:{}  {message}",
-            diagnostic.line, diagnostic.column
-        );
-        let (row, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 18.0),
-            Sense::hover(),
-        );
-        let response = ui.interact(
-            row,
-            ui.make_persistent_id(("problem", path.clone(), diagnostic.line)),
-            Sense::click(),
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().rect_filled(row, 0, SELECT);
-        }
-        ui.painter().text(
-            Pos2::new(row.left() + 4.0, row.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            mono(11.0),
-            if response.hovered() { TEXT } else { color },
-        );
-        if response.clicked() {
-            jump = Some((path.clone(), diagnostic.line));
-        }
-    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+            for (path, diagnostic) in &problems {
+                let relative = root
+                    .as_ref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let color = match diagnostic.severity {
+                    Severity::Error => ERROR,
+                    Severity::Warning => AMBER,
+                    Severity::Info | Severity::Hint => TEAL,
+                };
+                let message = diagnostic.message.replace('\n', " ");
+                let text = format!(
+                    "● {relative}:{}:{}  {message}",
+                    diagnostic.line, diagnostic.column
+                );
+                let (row, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 18.0),
+                    Sense::hover(),
+                );
+                let response = ui.interact(
+                    row,
+                    ui.make_persistent_id(("problem", path.clone(), diagnostic.line)),
+                    Sense::click(),
+                );
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(row, 0, SELECT);
+                }
+                ui.painter().text(
+                    Pos2::new(row.left() + 4.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    mono(11.0),
+                    if response.hovered() { TEXT } else { color },
+                );
+                if response.clicked() {
+                    jump = Some((path.clone(), diagnostic.line));
+                }
+            }
+        });
     if let Some((path, line)) = jump {
         app.open_file(path);
         if let Some(doc) = app.documents.get_mut(app.active_doc) {
@@ -1331,51 +1335,60 @@ fn build_errors(app: &mut FrameApp, ui: &mut egui::Ui) {
     }
     let root = app.project.as_ref().map(|project| project.root.clone());
     let mut jump = None;
-    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-    for (index, problem) in problems.iter().enumerate() {
-        let relative = root
-            .as_ref()
-            .and_then(|root| problem.path.strip_prefix(root).ok())
-            .unwrap_or(&problem.path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let color = if problem.error { ERROR } else { AMBER };
-        let text = format!(
-            "{}:{}:{}  {}",
-            relative,
-            problem.line,
-            problem.column.max(1),
-            problem.message
-        );
-        let (row, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 18.0),
-            Sense::hover(),
-        );
-        let response = ui.interact(
-            row,
-            ui.make_persistent_id(("build-error", index)),
-            Sense::click(),
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().rect_filled(row, 0, SELECT);
-        }
-        ui.painter().text(
-            Pos2::new(row.left() + 4.0, row.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            mono(11.0),
-            if response.hovered() { TEXT } else { color },
-        );
-        if response.clicked() {
-            jump = Some((problem.path.clone(), problem.line, problem.column));
-        }
-    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+            for (index, problem) in problems.iter().enumerate() {
+                let relative = root
+                    .as_ref()
+                    .and_then(|root| problem.path.strip_prefix(root).ok())
+                    .unwrap_or(&problem.path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let color = if problem.error { ERROR } else { AMBER };
+                let text = format!(
+                    "{}:{}:{}  {}",
+                    relative,
+                    problem.line,
+                    problem.column.max(1),
+                    problem.message
+                );
+                let (row, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 18.0),
+                    Sense::hover(),
+                );
+                let response = ui.interact(
+                    row,
+                    ui.make_persistent_id(("build-error", index)),
+                    Sense::click(),
+                );
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(row, 0, SELECT);
+                }
+                ui.painter().text(
+                    Pos2::new(row.left() + 4.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    mono(11.0),
+                    if response.hovered() { TEXT } else { color },
+                );
+                if response.clicked() {
+                    jump = Some((problem.path.clone(), problem.line, problem.column));
+                }
+            }
+        });
     if let Some((path, line, column)) = jump {
+        let key = path_key(&path);
         app.open_file(path);
+        // A best-effort path may not open; only jump when the click really
+        // landed on the active document.
         if let Some(doc) = app.documents.get_mut(app.active_doc) {
-            doc.goto_line = Some(line);
-            doc.goto_column = Some(column);
+            if path_key(&doc.path) == key {
+                doc.goto_line = Some(line);
+                doc.goto_column = Some(column);
+            }
         }
     }
 }

@@ -2132,7 +2132,15 @@ impl FrameApp {
             let build_dir = project.build_dir.clone();
             for line in &self.console {
                 if let Some(problem) = parse_build_line(line, &root, &build_dir) {
-                    if !self.build_problems.contains(&problem) {
+                    // Dedupe key: (path, line, column, message) — severity is
+                    // not part of it.
+                    let fresh = !self.build_problems.iter().any(|p| {
+                        p.path == problem.path
+                            && p.line == problem.line
+                            && p.column == problem.column
+                            && p.message == problem.message
+                    });
+                    if fresh {
                         self.build_problems.push(problem);
                         if self.build_problems.len() >= BUILD_PROBLEMS_CAP {
                             break;
@@ -2213,14 +2221,15 @@ fn join_normalized(base: &Path, rel: &Path) -> PathBuf {
 /// build dir; if neither exists the build-dir-relative path is kept
 /// best-effort (opening it will fail gracefully).
 pub fn parse_build_line(line: &str, root: &Path, build_dir: &Path) -> Option<BuildProblem> {
-    // Order matters: `: error:` never matches inside `: fatal error:`.
+    // Earliest marker wins: a warning message may itself quote `: error:`.
     let (idx, marker, error) = [
-        (": error:", true),
         (": fatal error:", true),
+        (": error:", true),
         (": warning:", false),
     ]
     .into_iter()
-    .find_map(|(marker, error)| line.find(marker).map(|idx| (idx, marker, error)))?;
+    .filter_map(|(marker, error)| line.find(marker).map(|idx| (idx, marker, error)))
+    .min_by_key(|(idx, _, _)| *idx)?;
     let loc = &line[..idx];
     // Strip an optional ":column" — only when the token before it is also a
     // number, so a Windows drive colon is never mistaken for a column.
@@ -2906,6 +2915,36 @@ mod tests {
         assert_eq!(fatal.line, 3);
         assert_eq!(fatal.message, "qapp.h: No such file");
         assert!(parse_build_line("make: *** [all] Error 1", root, b).is_none());
+    }
+
+    #[test]
+    fn parses_build_line_variants() {
+        let root = Path::new(r"D:\p");
+        let b = Path::new(r"D:\p\build");
+        // No column.
+        let n = parse_build_line("src/main.cpp:10: error: missing semicolon", root, b).unwrap();
+        assert_eq!(n.line, 10);
+        assert_eq!(n.column, 0);
+        assert!(n.error);
+        assert_eq!(n.message, "missing semicolon");
+        // Warning with a drive-letter absolute path.
+        let w = parse_build_line(r"C:\src\main.cpp:10:5: warning: unused variable", root, b).unwrap();
+        assert!(!w.error);
+        assert_eq!(w.line, 10);
+        assert_eq!(w.column, 5);
+        assert_eq!(w.path, Path::new(r"C:\src\main.cpp"));
+    }
+
+    #[test]
+    fn parses_warning_quoting_error_marker() {
+        let root = Path::new(r"D:\p");
+        let b = Path::new(r"D:\p\build");
+        let w =
+            parse_build_line(r#"main.cpp:7:1: warning: found ": error:" in output"#, root, b)
+                .unwrap();
+        assert!(!w.error);
+        assert_eq!(w.line, 7);
+        assert_eq!(w.column, 1);
     }
 
     #[test]
