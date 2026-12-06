@@ -272,6 +272,7 @@ pub fn code_editor(
     breakpoints: &[usize],
     goto: Option<(usize, usize)>,
     find_matches: &[(usize, usize)],
+    focus_goto: bool,
 ) -> EditorOutput {
     let line_count = text.split('\n').count().max(1);
     let content_h = line_count as f32 * LINE_HEIGHT;
@@ -393,7 +394,11 @@ pub fn code_editor(
                                 egui::text::CCursor::new(index),
                             )));
                         out.state.store(ui.ctx(), out.response.id);
-                        out.response.request_focus();
+                        // The find bar keeps the keyboard while open, so
+                        // find jumps move the caret without stealing focus.
+                        if focus_goto {
+                            out.response.request_focus();
+                        }
                         *caret_line = line;
                         caret = (line, column);
                         caret_index = Some(index);

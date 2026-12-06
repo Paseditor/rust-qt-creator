@@ -1374,8 +1374,11 @@ impl FrameApp {
             return;
         }
         if let Some(doc) = self.documents.get_mut(self.active_doc) {
-            doc.text = replace_all(&doc.text, &self.find_query, &self.find_replace);
-            doc.dirty = true;
+            let new_text = replace_all(&doc.text, &self.find_query, &self.find_replace);
+            if new_text != doc.text {
+                doc.text = new_text;
+                doc.dirty = true;
+            }
         }
         self.refresh_matches();
         self.find_index = 0;
@@ -2193,24 +2196,22 @@ impl eframe::App for FrameApp {
                         ui.set_min_width(360.0);
                         let font = crate::theme::mono(11.0);
                         ui.horizontal(|ui| {
+                            let query_id = egui::Id::unique("find-query");
+                            if self.find_focus {
+                                ui.memory_mut(|m| m.request_focus(query_id));
+                                self.find_focus = false;
+                            }
                             let query = ui.add(
                                 egui::TextEdit::singleline(&mut self.find_query)
                                     .hint_text("Найти")
-                                    .id(egui::Id::unique("find-query"))
+                                    .id(query_id)
                                     .desired_width(220.0)
                                     .font(font.clone()),
                             );
-                            if self.find_focus {
-                                query.request_focus();
-                                self.find_focus = false;
-                            }
                             if query.changed() {
-                                // Jump to the first hit; the editor's goto
-                                // grabs focus, so take it right back.
                                 self.refresh_matches();
                                 self.find_index = 0;
                                 self.jump_to_current();
-                                self.find_focus = true;
                             }
                             if query.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -2221,6 +2222,8 @@ impl eframe::App for FrameApp {
                                     1
                                 };
                                 self.find_next(dir);
+                                // egui gives up focus on Enter; re-grab so
+                                // repeated Enter keeps navigating.
                                 self.find_focus = true;
                             }
                             let counter = if self.find_matches.is_empty() {
@@ -2602,6 +2605,12 @@ mod tests {
         assert_eq!(app.find_index, 0);
         assert_eq!(doc.goto_line, Some(1));
         assert_eq!(doc.goto_column, Some(1));
+
+        // A no-op replace must not dirty the document.
+        app.documents[app.active_doc].mark_saved();
+        app.find_query = "zzz".to_owned();
+        app.replace_all_matches();
+        assert!(!app.documents[app.active_doc].dirty);
 
         app.close_find();
         assert!(!app.find_open);

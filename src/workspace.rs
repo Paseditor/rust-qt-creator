@@ -47,6 +47,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
     } else {
         Vec::new()
     };
+    let focus_goto = !app.find_open;
     let Some(doc) = app.documents.get_mut(index) else {
         empty_state(ui, "Нет открытых файлов");
         return;
@@ -65,6 +66,7 @@ fn cpp_body(app: &mut FrameApp, ui: &mut egui::Ui) {
         &breakpoints,
         goto,
         &find_ranges,
+        focus_goto,
     );
     doc.caret_line = output.caret.0;
     doc.caret_column = output.caret.1;
@@ -140,6 +142,7 @@ fn qml_body(app: &mut FrameApp, ui: &mut egui::Ui) {
                 &[],
                 goto,
                 &[],
+                true,
             );
             doc.caret_line = output.caret.0;
             doc.caret_column = output.caret.1;
@@ -534,6 +537,7 @@ fn widgets_xml_view(app: &mut FrameApp, ui: &mut egui::Ui) {
             &[],
             goto,
             &[],
+            true,
         );
         doc.caret_line = output.caret.0;
         doc.caret_column = output.caret.1;
